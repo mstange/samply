@@ -1,8 +1,11 @@
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::sync::Mutex;
 
+use byteorder::{BigEndian, ByteOrder, LittleEndian};
 use debugid::DebugId;
 use linux_perf_data::jitdump::{
     JitCodeDebugInfoRecord, JitCodeLoadRecord, JitDumpReader, JitDumpRecord, JitDumpRecordHeader,
@@ -20,6 +23,7 @@ use crate::shared::{
     LookupAddress, SymbolInfo,
 };
 use crate::symbol_map::{GetInnerSymbolMap, SymbolMap, SymbolMapTrait};
+use crate::symbol_map_string_interner::SymbolMapStringHandle;
 use crate::{FileTypes, SourceFilePath, SourceFilePathHandle, SyncAddressInfo};
 use crate::{FunctionNameHandle, SymbolMapStringInterner, SymbolNameHandle};
 
@@ -152,6 +156,341 @@ fn parse_js_jit_function_name(raw_name: &str) -> Option<(&str, Option<&str>)> {
     None
 }
 
+/// `SAMPLY_JIT_CODE_DEBUG_INFO`, "SJdi" in little endian. Maps the code of the
+/// next JIT_CODE_LOAD record to source positions, including inlined functions.
+///
+/// ```text
+/// struct SamplyJitCodeDebugInfoRecord {
+///   code_addr: u64,
+///   code_offset_count: u64,
+///   source_position_count: u64,
+///   string_count: u64,
+///   /// The size of each source position, at least 32 bytes.
+///   source_position_size: u64,
+///   code_offsets: CodeOffset[code_offset_count],
+///   source_positions: SourcePosition[source_position_count],
+///   /// NUL-terminated UTF-8.
+///   strings: char[][string_count],
+/// }
+/// ```
+///
+/// Consumers ignore any fields after the ones they know, so new fields can be
+/// appended to the source positions without a new record type.
+const SAMPLY_JIT_CODE_DEBUG_INFO: JitDumpRecordType =
+    JitDumpRecordType(u32::from_le_bytes(*b"SJdi"));
+
+/// Set in `SourcePosition::flags` if the function is a script function, for
+/// example a JS function.
+const SOURCE_POSITION_FLAG_IS_SCRIPT: u32 = 1;
+
+#[derive(Debug)]
+struct SamplyJitCodeDebugInfoRecord<'a> {
+    #[allow(unused)]
+    code_addr: u64,
+
+    code_offsets: RawDataElemSlice<'a, CodeOffsetRecord>,
+    source_positions: RawDataElemSlice<'a, SourcePosition>,
+
+    strings: Vec<RawData<'a>>,
+}
+
+struct CodeOffsetRecord {
+    /// The code address offset, relative to the function start address.
+    /// This record describes all instructions starting at this offset,
+    /// up to the next code offset record's offset.
+    code_offset: u32,
+    /// The index of the source position.
+    source_position: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SourcePosition {
+    /// The index of the caller source position, if this source position
+    /// is within an inlined function. Otherwise -1.
+    caller_index: i32,
+    /// The name of the function. This is an index into the string list.
+    function_name: u32,
+    /// The name of the file which the function is declared in. This is
+    /// an index into the string list. -1 if unknown.
+    file: i32,
+    /// The line number where the function starts, 1-based. 0 if unknown.
+    function_start_line: u32,
+    /// The column number where the function starts, 1-based. 0 if unknown.
+    function_start_column: u32,
+    /// The line number, 1-based. 0 if unknown.
+    line: u32,
+    /// The column number, 1-based. 0 if unknown.
+    column: u32,
+    /// `SOURCE_POSITION_FLAG_*` bits.
+    flags: u32,
+}
+
+trait InfallibleParseFromRawData<'a> {
+    /// The minimum size of an element.
+    const DATA_LEN: usize;
+
+    /// Receives a RawData of at least `elem_len` bytes, with `elem_len >= DATA_LEN`.
+    fn parse(endian: Endianness, data: RawData<'a>, elem_len: usize) -> Self;
+}
+
+struct RawDataElemSlice<'a, T> {
+    endian: Endianness,
+    data: RawData<'a>,
+    len: usize,
+    elem_len: usize,
+    _phantom: PhantomData<&'a T>,
+}
+
+impl<'a, T: InfallibleParseFromRawData<'a>> RawDataElemSlice<'a, T> {
+    pub fn new(endian: Endianness, data: RawData<'a>, len: usize, elem_len: usize) -> Self {
+        assert!(elem_len >= T::DATA_LEN);
+        assert_eq!(data.len(), len * elem_len);
+        Self {
+            endian,
+            data,
+            len,
+            elem_len,
+            _phantom: PhantomData,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[allow(unused)]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn get(&self, index: usize) -> Option<T> {
+        if index >= self.len {
+            return None;
+        }
+
+        let data = self
+            .data
+            .get(index * self.elem_len..self.data.len())
+            .unwrap();
+        Some(T::parse(self.endian, data, self.elem_len))
+    }
+
+    #[inline]
+    pub fn binary_search_by<F>(&self, mut f: F) -> Result<usize, usize>
+    where
+        F: FnMut(&T) -> Ordering,
+    {
+        let mut size = self.len();
+        if size == 0 {
+            return Err(0);
+        }
+        let mut base = 0usize;
+
+        while size > 1 {
+            let half = size / 2;
+            let mid = base + half;
+
+            let cmp = f(&self.get(mid).unwrap());
+            base = if cmp == Ordering::Greater { base } else { mid };
+            size -= half;
+        }
+
+        let cmp = f(&self.get(base).unwrap());
+        if cmp == Ordering::Equal {
+            Ok(base)
+        } else {
+            let result = base + (cmp == Ordering::Less) as usize;
+            Err(result)
+        }
+    }
+
+    #[inline]
+    pub fn binary_search_by_key<B, F>(&self, b: &B, mut f: F) -> Result<usize, usize>
+    where
+        F: FnMut(&T) -> B,
+        B: Ord,
+    {
+        self.binary_search_by(|k| f(k).cmp(b))
+    }
+}
+
+impl<'a, T: InfallibleParseFromRawData<'a> + std::fmt::Debug> std::fmt::Debug
+    for RawDataElemSlice<'a, T>
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries((0..self.len).map(|i| self.get(i).unwrap()))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for CodeOffsetRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodeOffsetRecord")
+            .field("code_offset", &format_args!("{:#x}", self.code_offset))
+            .field("source_position", &self.source_position)
+            .finish()
+    }
+}
+
+impl<'a> SamplyJitCodeDebugInfoRecord<'a> {
+    pub fn parse(endian: Endianness, data: RawData<'a>) -> Result<Self, std::io::Error> {
+        let (code_addr, code_offset_count, source_position_count, string_count, remaining_data) =
+            match endian {
+                Endianness::LittleEndian => Self::parse_fields::<LittleEndian>(data)?,
+                Endianness::BigEndian => Self::parse_fields::<BigEndian>(data)?,
+            };
+
+        let mut cur = remaining_data;
+        let size = match endian {
+            Endianness::LittleEndian => cur.read_u64::<LittleEndian>()?,
+            Endianness::BigEndian => cur.read_u64::<BigEndian>()?,
+        };
+        let source_position_size = usize::try_from(size)
+            .ok()
+            .filter(|size| *size >= SourcePosition::DATA_LEN)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "Invalid source_position_size {size} in SAMPLY_JIT_CODE_DEBUG_INFO record"
+                    ),
+                )
+            })?;
+        let list_len = |count: usize, elem_size: usize, what: &str| {
+            count.checked_mul(elem_size).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("Invalid {what} count {count} in SAMPLY_JIT_CODE_DEBUG_INFO record"),
+                )
+            })
+        };
+        let code_offset_list_bytes = cur.split_off_prefix(list_len(
+            code_offset_count,
+            CodeOffsetRecord::DATA_LEN,
+            "code offset",
+        )?)?;
+        let source_position_list_bytes = cur.split_off_prefix(list_len(
+            source_position_count,
+            source_position_size,
+            "source position",
+        )?)?;
+
+        let mut strings = Vec::new();
+
+        for i in 0..string_count {
+            let Some(s) = cur.read_string() else {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("Couldn't find NUL byte for string at index {i} in SAMPLY_JIT_CODE_DEBUG_INFO record for address {code_addr:#x}")));
+            };
+            strings.push(s);
+        }
+
+        Ok(Self {
+            code_addr,
+            code_offsets: RawDataElemSlice::new(
+                endian,
+                code_offset_list_bytes,
+                code_offset_count,
+                CodeOffsetRecord::DATA_LEN,
+            ),
+            source_positions: RawDataElemSlice::new(
+                endian,
+                source_position_list_bytes,
+                source_position_count,
+                source_position_size,
+            ),
+            strings,
+        })
+    }
+
+    fn parse_fields<O: ByteOrder>(
+        data: RawData<'a>,
+    ) -> Result<(u64, usize, usize, u64, RawData<'a>), std::io::Error> {
+        let mut cur = data;
+        let code_addr = cur.read_u64::<O>()?;
+        let code_offset_count = usize::try_from(cur.read_u64::<O>()?)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let source_position_count = usize::try_from(cur.read_u64::<O>()?)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let string_count = cur.read_u64::<O>()?;
+        Ok((
+            code_addr,
+            code_offset_count,
+            source_position_count,
+            string_count,
+            cur,
+        ))
+    }
+
+    pub fn get_string(&self, index: usize) -> Option<RawData<'a>> {
+        self.strings.get(index).copied()
+    }
+}
+
+impl CodeOffsetRecord {
+    pub fn parse(endian: Endianness, data: RawData<'_>) -> Result<Self, std::io::Error> {
+        match endian {
+            Endianness::LittleEndian => Self::parse_impl::<LittleEndian>(data),
+            Endianness::BigEndian => Self::parse_impl::<BigEndian>(data),
+        }
+    }
+
+    pub fn parse_impl<O: ByteOrder>(data: RawData<'_>) -> Result<Self, std::io::Error> {
+        let mut cur = data;
+        let code_offset = cur.read_u32::<O>()?;
+        let source_position = cur.read_u32::<O>()?;
+        Ok(Self {
+            code_offset,
+            source_position,
+        })
+    }
+}
+
+impl<'a> InfallibleParseFromRawData<'a> for CodeOffsetRecord {
+    const DATA_LEN: usize = 8;
+    fn parse(endian: Endianness, data: RawData<'a>, _elem_len: usize) -> Self {
+        Self::parse(endian, data).unwrap()
+    }
+}
+
+impl SourcePosition {
+    pub fn parse(endian: Endianness, data: RawData<'_>) -> Result<Self, std::io::Error> {
+        match endian {
+            Endianness::LittleEndian => Self::parse_impl::<LittleEndian>(data),
+            Endianness::BigEndian => Self::parse_impl::<BigEndian>(data),
+        }
+    }
+
+    pub fn parse_impl<O: ByteOrder>(data: RawData<'_>) -> Result<Self, std::io::Error> {
+        let mut cur = data;
+        let caller_index = cur.read_i32::<O>()?;
+        let function_name = cur.read_u32::<O>()?;
+        let file = cur.read_i32::<O>()?;
+        let function_start_line = cur.read_u32::<O>()?;
+        let function_start_column = cur.read_u32::<O>()?;
+        let line = cur.read_u32::<O>()?;
+        let column = cur.read_u32::<O>()?;
+        let flags = cur.read_u32::<O>()?;
+        Ok(Self {
+            caller_index,
+            function_name,
+            file,
+            line,
+            column,
+            function_start_line,
+            function_start_column,
+            flags,
+        })
+    }
+}
+
+impl<'a> InfallibleParseFromRawData<'a> for SourcePosition {
+    const DATA_LEN: usize = 32;
+    fn parse(endian: Endianness, data: RawData<'a>, _elem_len: usize) -> Self {
+        Self::parse(endian, data).unwrap()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct JitDumpIndex {
     pub endian: Endianness,
@@ -173,7 +512,8 @@ impl JitDumpIndex {
         let mut entries = Vec::new();
         let mut relative_addresses = Vec::new();
         let mut cumulative_address = 0;
-        let mut offset_and_len_of_pending_debug_record = None;
+        let mut offset_and_len_of_pending_debug_info_record = None;
+        let mut offset_and_len_of_pending_samply_debug_info_record = None;
         while let Some(record_header) = reader.next_record_header()? {
             match record_header.record_type {
                 JitDumpRecordType::JIT_CODE_LOAD => {
@@ -185,9 +525,12 @@ impl JitDumpIndex {
                         panic!()
                     };
                     let code_debug_info_record_offset_and_len =
-                        offset_and_len_of_pending_debug_record.take();
+                        offset_and_len_of_pending_debug_info_record.take();
+                    let samply_debug_info_offset_and_len =
+                        offset_and_len_of_pending_samply_debug_info_record.take();
                     let relative_address = cumulative_address;
                     cumulative_address += record.code_bytes.len() as u32;
+                    // eprintln!("JIT_CODE_LOAD at {} for function {}", raw_record.start_offset, std::str::from_utf8(&record.function_name.as_slice()).unwrap());
 
                     entries.push(JitDumpIndexEntry {
                         code_load_record_offset: raw_record.start_offset,
@@ -195,6 +538,7 @@ impl JitDumpIndex {
                             + record.code_bytes_offset_from_record_header_start() as u64,
                         name_len: record.function_name.len() as u32,
                         code_debug_info_record_offset_and_len,
+                        samply_debug_info_offset_and_len,
                         code_bytes_len: record.code_bytes.len() as u64,
                     });
                     relative_addresses.push(relative_address);
@@ -204,7 +548,15 @@ impl JitDumpIndex {
                     if !reader.skip_next_record()? {
                         break;
                     }
-                    offset_and_len_of_pending_debug_record =
+                    offset_and_len_of_pending_debug_info_record =
+                        Some((offset, record_header.total_size));
+                }
+                SAMPLY_JIT_CODE_DEBUG_INFO => {
+                    let offset = reader.next_record_offset();
+                    if !reader.skip_next_record()? {
+                        break;
+                    }
+                    offset_and_len_of_pending_samply_debug_info_record =
                         Some((offset, record_header.total_size));
                 }
                 _ => {
@@ -224,23 +576,23 @@ impl JitDumpIndex {
     }
 
     /// Returns (entry index, entry relative address, offset from entry start)
-    pub fn lookup_relative_address(&self, address: u32) -> Option<(usize, u32, u64)> {
+    pub fn lookup_relative_address(&self, address: u32) -> Option<(usize, u32, u32)> {
         let index = match self.relative_addresses.binary_search(&address) {
             Ok(i) => i,
             Err(0) => return None,
             Err(i) => i - 1,
         };
         let symbol_address = self.relative_addresses[index];
-        let offset_relative_to_symbol = (address - symbol_address) as u64;
+        let offset_relative_to_symbol = address - symbol_address;
         let desc = &self.entries[index];
-        if offset_relative_to_symbol >= desc.code_bytes_len {
+        if u64::from(offset_relative_to_symbol) >= desc.code_bytes_len {
             return None;
         }
         Some((index, symbol_address, offset_relative_to_symbol))
     }
 
     /// Returns (entry index, entry relative address, offset from entry start)
-    pub fn lookup_offset(&self, offset: u64) -> Option<(usize, u32, u64)> {
+    pub fn lookup_offset(&self, offset: u64) -> Option<(usize, u32, u32)> {
         let index = match self
             .entries
             .binary_search_by_key(&offset, |entry| entry.code_bytes_offset)
@@ -250,9 +602,9 @@ impl JitDumpIndex {
             Err(i) => i - 1,
         };
         let symbol_code_bytes_offset = self.entries[index].code_bytes_offset;
-        let offset_relative_to_symbol = offset - symbol_code_bytes_offset;
+        let offset_relative_to_symbol = u32::try_from(offset - symbol_code_bytes_offset).ok()?;
         let desc = &self.entries[index];
-        if offset_relative_to_symbol >= desc.code_bytes_len {
+        if u64::from(offset_relative_to_symbol) >= desc.code_bytes_len {
             return None;
         }
         let symbol_address = self.relative_addresses[index];
@@ -266,6 +618,9 @@ pub struct JitDumpIndexEntry {
     pub code_bytes_offset: u64,
     pub name_len: u32,
     pub code_debug_info_record_offset_and_len: Option<(u64, u32)>,
+    /// The file offset and length of the SAMPLY_JIT_CODE_DEBUG_INFO record,
+    /// including the record header.
+    pub samply_debug_info_offset_and_len: Option<(u64, u32)>,
     pub code_bytes_len: u64,
 }
 
@@ -326,12 +681,26 @@ pub struct JitDumpSymbolMapInnerWrapper<'data>(pub Box<dyn SymbolMapTrait + Send
 
 #[derive(Debug)]
 struct JitDumpSymbolMapCache<'a, T: FileContents> {
+    pub inner: JitDumpSymbolMapCacheInner<'a, T>,
+    pub string_interner: RawDataSymbolMapStringInterner<'a>,
+}
+
+#[derive(Debug)]
+struct JitDumpSymbolMapCacheInner<'a, T: FileContents> {
     names: HashMap<usize, &'a [u8]>,
-    debug_infos: HashMap<usize, JitCodeDebugInfoRecord<'a>>,
-    string_interner: SymbolMapStringInterner<'a>,
+    debug_infos: HashMap<usize, JitDumpDebugInfoEnum<'a>>,
     data: &'a FileContentsWrapper<T>,
     index: &'a JitDumpIndex,
 }
+
+#[derive(Debug)]
+enum JitDumpDebugInfoEnum<'a> {
+    Perf(JitCodeDebugInfoRecord<'a>),
+    Samply(SamplyJitCodeDebugInfoRecord<'a>),
+}
+
+#[derive(Debug)]
+struct RawDataSymbolMapStringInterner<'a>(SymbolMapStringInterner<'a>);
 
 impl<'a, T: FileContents> JitDumpSymbolMapCache<'a, T> {
     pub fn new(
@@ -340,9 +709,19 @@ impl<'a, T: FileContents> JitDumpSymbolMapCache<'a, T> {
         generation: SymbolMapGeneration,
     ) -> Self {
         Self {
+            inner: JitDumpSymbolMapCacheInner::new(data, index),
+            string_interner: RawDataSymbolMapStringInterner(SymbolMapStringInterner::new(
+                generation,
+            )),
+        }
+    }
+}
+
+impl<'a, T: FileContents> JitDumpSymbolMapCacheInner<'a, T> {
+    pub fn new(data: &'a FileContentsWrapper<T>, index: &'a JitDumpIndex) -> Self {
+        Self {
             names: HashMap::new(),
             debug_infos: HashMap::new(),
-            string_interner: SymbolMapStringInterner::new(generation),
             data,
             index,
         }
@@ -364,21 +743,45 @@ impl<'a, T: FileContents> JitDumpSymbolMapCache<'a, T> {
         Some(name)
     }
 
-    pub fn get_debug_info(&mut self, entry_index: usize) -> Option<&JitCodeDebugInfoRecord<'a>> {
-        match self.debug_infos.entry(entry_index) {
-            Entry::Occupied(entry) => Some(entry.into_mut()),
-            Entry::Vacant(entry) => {
-                let desc = &self.index.entries[entry_index];
-                let (record_start, record_len) = desc.code_debug_info_record_offset_and_len?;
-                let record_data = self
-                    .data
-                    .read_bytes_at(record_start, record_len.into())
-                    .ok()?;
-                let mut record_data = RawData::Single(record_data);
-                record_data.skip(JitDumpRecordHeader::SIZE).ok()?;
-                let record = JitCodeDebugInfoRecord::parse(self.index.endian, record_data).ok()?;
-                Some(entry.insert(record))
-            }
+    pub fn get_debug_info(&mut self, entry_index: usize) -> Option<&JitDumpDebugInfoEnum<'a>> {
+        let entry = match self.debug_infos.entry(entry_index) {
+            Entry::Occupied(entry) => return Some(entry.into_mut()),
+            Entry::Vacant(entry) => entry,
+        };
+        let desc = &self.index.entries[entry_index];
+        let record = if let Some((record_start, record_len)) = desc.samply_debug_info_offset_and_len
+        {
+            let record_data = self
+                .data
+                .read_bytes_at(record_start, record_len.into())
+                .ok()?;
+            let mut record_data = RawData::Single(record_data);
+            record_data.skip(JitDumpRecordHeader::SIZE).ok()?;
+            let record =
+                SamplyJitCodeDebugInfoRecord::parse(self.index.endian, record_data).ok()?;
+            JitDumpDebugInfoEnum::Samply(record)
+        } else if let Some((record_start, record_len)) = desc.code_debug_info_record_offset_and_len
+        {
+            let record_data = self
+                .data
+                .read_bytes_at(record_start, record_len.into())
+                .ok()?;
+            let mut record_data = RawData::Single(record_data);
+            record_data.skip(JitDumpRecordHeader::SIZE).ok()?;
+            let record = JitCodeDebugInfoRecord::parse(self.index.endian, record_data).ok()?;
+            JitDumpDebugInfoEnum::Perf(record)
+        } else {
+            return None;
+        };
+        Some(entry.insert(record))
+    }
+}
+
+impl<'a> RawDataSymbolMapStringInterner<'a> {
+    pub fn intern_string(&mut self, s: RawData<'a>) -> SymbolMapStringHandle {
+        match s.as_slice() {
+            Cow::Borrowed(s) => self.0.intern_cow(String::from_utf8_lossy(s)),
+            Cow::Owned(s) => self.0.intern_owned(&String::from_utf8_lossy(&s)),
         }
     }
 }
@@ -388,46 +791,72 @@ impl<'a, T: FileContents> JitDumpSymbolMapInner<'a, T> {
         &self,
         index: usize,
         symbol_address: u32,
-        offset_relative_to_symbol: u64,
+        offset_relative_to_symbol: u32,
     ) -> Option<SyncAddressInfo> {
         let mut cache = self.cache.lock().unwrap();
-        let name_bytes = cache.get_function_name(index)?;
-        let name_str = String::from_utf8_lossy(name_bytes);
-        let frames = Self::get_frames(&mut cache, index, &name_str, offset_relative_to_symbol);
+        let JitDumpSymbolMapCache {
+            inner: cache_inner,
+            string_interner,
+        } = &mut *cache;
 
-        let name = cache.string_interner.intern_cow(name_str);
+        let name_bytes = cache_inner.get_function_name(index)?;
+        let name_str = String::from_utf8_lossy(name_bytes);
+        let frames = Self::get_frames(
+            cache_inner,
+            string_interner,
+            index,
+            &name_str,
+            offset_relative_to_symbol,
+        );
+
+        let name = string_interner.0.intern_cow(name_str);
         let symbol = SymbolInfo {
             address: symbol_address,
             size: Some(self.index.entries[index].code_bytes_len as u32),
             name: name.into(),
         };
+
         Some(SyncAddressInfo { symbol, frames })
     }
 
     fn get_frames(
-        cache: &mut JitDumpSymbolMapCache<'a, T>,
+        cache: &mut JitDumpSymbolMapCacheInner<'a, T>,
+        string_interner: &mut RawDataSymbolMapStringInterner<'a>,
         index: usize,
         name_str: &str,
-        offset_relative_to_symbol: u64,
+        offset_relative_to_symbol: u32,
     ) -> Option<FramesLookupResult> {
+        let perf_debug_info = match cache.get_debug_info(index) {
+            // JIT_CODE_DEBUG_INFO has no inline info.
+            Some(JitDumpDebugInfoEnum::Perf(perf_debug_info)) => Some(perf_debug_info),
+            // SAMPLY_JIT_CODE_DEBUG_INFO has inline info.
+            Some(JitDumpDebugInfoEnum::Samply(samply_debug_info)) => {
+                match Self::get_frames_from_samply_debug_info(
+                    samply_debug_info,
+                    string_interner,
+                    offset_relative_to_symbol,
+                ) {
+                    Some(frames) => return Some(FramesLookupResult::Available(frames)),
+                    None => None,
+                }
+            }
+            // No debug info
+            None => None,
+        };
+
         let mut frame = FrameDebugInfo::default();
         let mut has_any_frame_info = false;
-        if let Some(debug_info) = cache.get_debug_info(index) {
+        if let Some(debug_info) = perf_debug_info {
             has_any_frame_info = true;
-            let lookup_avma = debug_info.code_addr + offset_relative_to_symbol;
+            let lookup_avma = debug_info.code_addr + u64::from(offset_relative_to_symbol);
             let entry = debug_info.lookup(lookup_avma)?;
             let line = entry.line;
             // In jitdump, column 0 means "no column information" and column 1 means
             // "beginning of the line". FrameDebugInfo has no zero column, so treat
             // 0 as "unknown".
             let column = (entry.column != 0).then_some(entry.column);
-            let file_path = match entry.file_path.as_slice() {
-                Cow::Borrowed(s) => cache.string_interner.intern_cow(String::from_utf8_lossy(s)),
-                Cow::Owned(s) => cache
-                    .string_interner
-                    .intern_owned(&String::from_utf8_lossy(&s)),
-            };
-            let name = cache.string_interner.intern_owned(name_str);
+            let file_path = string_interner.intern_string(entry.file_path);
+            let name = string_interner.0.intern_owned(name_str);
             frame.function = Some(name.into());
             frame.file_path = Some(file_path.into());
             frame.line_number = Some(line);
@@ -436,11 +865,11 @@ impl<'a, T: FileContents> JitDumpSymbolMapInner<'a, T> {
 
         if let Some((function_name_str, raw_filename)) = parse_js_jit_function_name(name_str) {
             has_any_frame_info = true;
-            let function_name = cache.string_interner.intern_owned(function_name_str);
+            let function_name = string_interner.0.intern_owned(function_name_str);
             frame.function = Some(function_name.into());
             if let Some(raw_filename) = raw_filename {
                 let file_info = extract_file_info(raw_filename);
-                let file = cache.string_interner.intern_owned(file_info.filename);
+                let file = string_interner.0.intern_owned(file_info.filename);
                 frame.file_path = Some(file.into());
                 frame.function_start_line = file_info.start_line;
                 frame.function_start_column = file_info.start_col;
@@ -452,6 +881,63 @@ impl<'a, T: FileContents> JitDumpSymbolMapInner<'a, T> {
         } else {
             None
         }
+    }
+
+    fn get_frames_from_samply_debug_info(
+        debug_info: &SamplyJitCodeDebugInfoRecord<'a>,
+        string_interner: &mut RawDataSymbolMapStringInterner<'a>,
+        offset_relative_to_symbol: u32,
+    ) -> Option<Vec<FrameDebugInfo>> {
+        let index = match debug_info
+            .code_offsets
+            .binary_search_by_key(&offset_relative_to_symbol, |r| r.code_offset)
+        {
+            Ok(i) => i,
+            Err(0) => return None,
+            Err(i) => i - 1,
+        };
+        let mut source_pos_index = debug_info.code_offsets.get(index).unwrap().source_position;
+        let mut frames = Vec::new();
+        // A well-formed caller chain visits each source position at most once.
+        // Stop after that many steps so that a cycle can't make us loop forever.
+        let max_frames = debug_info.source_positions.len();
+        while let Some(source_pos) = usize::try_from(source_pos_index)
+            .ok()
+            .filter(|_| frames.len() < max_frames)
+            .and_then(|i| debug_info.source_positions.get(i))
+        {
+            let func_name_index = usize::try_from(source_pos.function_name).ok();
+            let file_path_index = usize::try_from(source_pos.file).ok();
+            let caller_index = u32::try_from(source_pos.caller_index).ok();
+            let func_name = func_name_index.and_then(|i| debug_info.get_string(i));
+            let file_path = file_path_index.and_then(|i| debug_info.get_string(i));
+
+            let func_name = func_name.map(|s| string_interner.intern_string(s).into());
+            let file_path = file_path.map(|s| string_interner.intern_string(s).into());
+            frames.push(FrameDebugInfo {
+                function: func_name,
+                file_path,
+                line_number: some_if_nonzero(source_pos.line),
+                column_number: some_if_nonzero(source_pos.column),
+                function_start_line: some_if_nonzero(source_pos.function_start_line),
+                function_start_column: some_if_nonzero(source_pos.function_start_column),
+                is_script: source_pos.flags & SOURCE_POSITION_FLAG_IS_SCRIPT != 0,
+            });
+            if let Some(caller_index) = caller_index {
+                source_pos_index = caller_index;
+            } else {
+                break;
+            }
+        }
+        Some(frames)
+    }
+}
+
+fn some_if_nonzero(x: u32) -> Option<u32> {
+    if x != 0 {
+        Some(x)
+    } else {
+        None
     }
 }
 
@@ -468,7 +954,7 @@ impl<T: FileContents> SymbolMapTrait for JitDumpSymbolMapInner<'_, T> {
         let iter = (0..self.symbol_count()).filter_map(move |i| {
             let address = self.index.relative_addresses[i];
             let mut cache = self.cache.lock().unwrap();
-            let name = cache.get_function_name(i)?;
+            let name = cache.inner.get_function_name(i)?;
             Some((address, String::from_utf8_lossy(name)))
         });
         Box::new(iter)
@@ -492,6 +978,7 @@ impl<T: FileContents> SymbolMapTrait for JitDumpSymbolMapInner<'_, T> {
             .lock()
             .unwrap()
             .string_interner
+            .0
             .resolve(handle.into());
         s.expect("unknown handle?")
     }
@@ -502,6 +989,7 @@ impl<T: FileContents> SymbolMapTrait for JitDumpSymbolMapInner<'_, T> {
             .lock()
             .unwrap()
             .string_interner
+            .0
             .resolve(handle.into());
         s.expect("unknown handle?")
     }
@@ -512,7 +1000,98 @@ impl<T: FileContents> SymbolMapTrait for JitDumpSymbolMapInner<'_, T> {
             .lock()
             .unwrap()
             .string_interner
+            .0
             .resolve(handle.into());
         SourceFilePath::RawPath(s.expect("unknown handle?"))
+    }
+}
+
+#[cfg(test)]
+mod debug_info_tests {
+    use linux_perf_data::linux_perf_event_reader::RawData;
+    use linux_perf_data::Endianness;
+
+    use super::SamplyJitCodeDebugInfoRecord;
+
+    fn body(source_positions: &[&[u32]]) -> Vec<u8> {
+        let mut body = Vec::new();
+        let source_position_size = source_positions[0].len() * 4;
+        for v in [0x1000u64, 1, source_positions.len() as u64, 2] {
+            body.extend_from_slice(&v.to_le_bytes());
+        }
+        body.extend_from_slice(&(source_position_size as u64).to_le_bytes());
+        for v in [0u32, 0] {
+            body.extend_from_slice(&v.to_le_bytes());
+        }
+        for pos in source_positions {
+            for v in *pos {
+                body.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        body.extend_from_slice(b"f\0file.js\0");
+        body
+    }
+
+    #[test]
+    fn flags_and_unknown_trailing_fields() {
+        // caller, name, file, start line, start col, line, col, flags, unknown
+        let body = body(&[&[u32::MAX, 0, 1, 3, 4, 5, 6, 1, 0xdead]]);
+        let record =
+            SamplyJitCodeDebugInfoRecord::parse(Endianness::LittleEndian, RawData::Single(&body))
+                .unwrap();
+        let pos = record.source_positions.get(0).unwrap();
+        assert_eq!((pos.line, pos.column, pos.flags), (5, 6, 1));
+        assert_eq!(
+            record.get_string(1).unwrap().as_slice().as_ref(),
+            b"file.js"
+        );
+    }
+
+    #[test]
+    fn source_positions_without_flags_are_rejected() {
+        let body = body(&[&[u32::MAX, 0, 1, 3, 4, 5, 6]]);
+        assert!(SamplyJitCodeDebugInfoRecord::parse(
+            Endianness::LittleEndian,
+            RawData::Single(&body)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn huge_counts_are_rejected() {
+        for counts in [[u64::MAX, 0], [0, u64::MAX], [u64::MAX / 4, 0]] {
+            // code_addr, code_offset_count, source_position_count, string_count,
+            // source_position_size
+            let mut body = Vec::new();
+            for v in [0x1000u64, counts[0], counts[1], 0, 32] {
+                body.extend_from_slice(&v.to_le_bytes());
+            }
+            assert!(SamplyJitCodeDebugInfoRecord::parse(
+                Endianness::LittleEndian,
+                RawData::Single(&body)
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn caller_cycle_terminates() {
+        // The only source position names itself as its caller.
+        let body = body(&[&[0, 0, 1, 3, 4, 5, 6, 1]]);
+        let record =
+            SamplyJitCodeDebugInfoRecord::parse(Endianness::LittleEndian, RawData::Single(&body))
+                .unwrap();
+        let mut string_interner = super::RawDataSymbolMapStringInterner(
+            crate::symbol_map_string_interner::SymbolMapStringInterner::new(
+                crate::generation::SymbolMapGeneration::new(),
+            ),
+        );
+        let frames = super::JitDumpSymbolMapInner::<Vec<u8>>::get_frames_from_samply_debug_info(
+            &record,
+            &mut string_interner,
+            0,
+        )
+        .unwrap();
+        assert_eq!(frames.len(), 1);
     }
 }

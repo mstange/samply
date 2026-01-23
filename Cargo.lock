@@ -2716,6 +2716,7 @@ dependencies = [
  "anyhow",
  "bitflags 2.13.2",
  "bitvec",
+ "byteorder",
  "bytesize",
  "cpp_demangle",
  "crc32fast",

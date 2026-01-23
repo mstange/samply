@@ -57,6 +57,7 @@ nom = "7.1.1"
 zerocopy = "0.8"
 zerocopy-derive = "0.8"
 linux-perf-data = { version = "0.13", default-features = false }
+byteorder = "1"
 crc32fast = "1.4.2"
 
 [dev-dependencies]
