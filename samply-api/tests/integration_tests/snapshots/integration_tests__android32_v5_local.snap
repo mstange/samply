@@ -18,6 +18,7 @@ expression: response
             "function_size": "0x30",
             "inlines": [
               {
+                "col": 66,
                 "file": "/Users/mstange/code/mozilla/mozglue/misc/AutoProfilerLabel.cpp",
                 "function": "_cxx_global_var_init",
                 "line": 55
@@ -27,6 +28,7 @@ expression: response
             "module_offset": "0x3c742"
           },
           {
+            "col": 26,
             "file": "/Users/mstange/code/mozilla/mozglue/baseprofiler/core/ProfileBufferEntry.cpp",
             "frame": 1,
             "function": "mozilla::baseprofiler::ProfileBuffer::StreamSamplesToJSON(mozilla::baseprofiler::SpliceableJSONWriter&, int, double, mozilla::baseprofiler::UniqueStacks&) const::$_0::operator()(mozilla::ProfileChunkedBuffer::Reader*) const",
@@ -34,11 +36,13 @@ expression: response
             "function_size": "0x9a0",
             "inlines": [
               {
+                "col": 12,
                 "file": "/Users/mstange/.mozbuild/android-ndk-r20/sources/cxx-stl/llvm-libc++/include/string",
                 "function": "std::__ndk1::basic_string<char, std::__ndk1::char_traits<char>, std::__ndk1::allocator<char> >::append(char const*)",
                 "line": 2582
               },
               {
+                "col": 91,
                 "file": "/Users/mstange/.mozbuild/android-ndk-r20/sources/cxx-stl/llvm-libc++/include/string",
                 "function": "std::__ndk1::basic_string<char, std::__ndk1::char_traits<char>, std::__ndk1::allocator<char> >::operator+=(char const*)",
                 "line": 992
@@ -49,6 +53,7 @@ expression: response
             "module_offset": "0xa7748"
           },
           {
+            "col": 7,
             "file": "/Users/mstange/code/mozilla/mozglue/baseprofiler/core/ProfileBufferEntry.cpp",
             "frame": 2,
             "function": "mozilla::baseprofiler::ProfileBuffer::StreamSamplesToJSON(mozilla::baseprofiler::SpliceableJSONWriter&, int, double, mozilla::baseprofiler::UniqueStacks&) const::$_0::operator()(mozilla::ProfileChunkedBuffer::Reader*) const",
@@ -56,31 +61,37 @@ expression: response
             "function_size": "0x9a0",
             "inlines": [
               {
+                "col": 32,
                 "file": "/Users/mstange/code/obj-m-android-opt/dist/include/mozilla/UniquePtr.h",
                 "function": "mozilla::UniquePtr<mozilla::JSONWriteFunc, mozilla::DefaultDelete<mozilla::JSONWriteFunc> >::get() const",
                 "line": 287
               },
               {
+                "col": 12,
                 "file": "/Users/mstange/code/obj-m-android-opt/dist/include/mozilla/UniquePtr.h",
                 "function": "mozilla::UniquePtr<mozilla::JSONWriteFunc, mozilla::DefaultDelete<mozilla::JSONWriteFunc> >::operator->() const",
                 "line": 282
               },
               {
+                "col": 5,
                 "file": "/Users/mstange/code/obj-m-android-opt/dist/include/mozilla/JSONWriter.h",
                 "function": "mozilla::JSONWriter::EndCollection(char const*)",
                 "line": 319
               },
               {
+                "col": 21,
                 "file": "/Users/mstange/code/obj-m-android-opt/dist/include/mozilla/JSONWriter.h",
                 "function": "mozilla::JSONWriter::EndArray()",
                 "line": 405
               },
               {
+                "col": 42,
                 "file": "/Users/mstange/code/mozilla/mozglue/baseprofiler/core/ProfileBufferEntry.cpp",
                 "function": "mozilla::baseprofiler::AutoArraySchemaWriter::~AutoArraySchemaWriter()",
                 "line": 149
               },
               {
+                "col": 1,
                 "file": "/Users/mstange/code/mozilla/mozglue/baseprofiler/core/ProfileBufferEntry.cpp",
                 "function": "mozilla::baseprofiler::WriteSample(mozilla::baseprofiler::SpliceableJSONWriter&, mozilla::baseprofiler::UniqueJSONStrings&, mozilla::baseprofiler::ProfileSample const&)",
                 "line": 367
