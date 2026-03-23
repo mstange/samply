@@ -67,7 +67,8 @@ async fn drive_single_candidate_symbol_map(
         CandidatePathInfo::SingleFile(fl) => LoadSymbolMap::<WholesymFileTypes>::new(
             fl,
             Some(MultiArchDisambiguator::DebugId(debug_id)),
-        ),
+        )
+        .with_jit_tier_frames(file_resolver.jit_tier_frames()),
         CandidatePathInfo::InDyldCache {
             dyld_cache_path,
             dylib_path,

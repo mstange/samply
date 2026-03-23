@@ -112,6 +112,9 @@ pub struct Converter<A: Arch> {
     /// keyed by the thread's label and the process's name.
     cpu_track_label_frames: HashMap<(StringHandle, StringHandle), ExtraLabelFrames>,
     per_cpu_labels_without_numbers: bool,
+
+    /// Whether to give JIT frames of JS functions a separate JS frame.
+    jit_tier_frames: bool,
 }
 
 struct SimpleperfConverterData {
@@ -220,6 +223,7 @@ impl<A: Arch> Converter<A> {
             should_emit_cswitch_markers: profile_creation_props.should_emit_cswitch_markers,
             cpu_track_label_frames: HashMap::new(),
             per_cpu_labels_without_numbers: profile_creation_props.per_cpu_labels_without_numbers,
+            jit_tier_frames: profile_creation_props.jit_tier_frames,
         }
     }
 
@@ -230,6 +234,7 @@ impl<A: Arch> Converter<A> {
             &self.unresolved_stacks,
             &mut self.jit_category_manager,
             &self.timestamp_converter,
+            self.jit_tier_frames,
         );
         profile
     }

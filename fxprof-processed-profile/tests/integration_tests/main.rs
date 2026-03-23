@@ -639,3 +639,140 @@ fn symbolicated_profile_with_source_locations() {
 
     insta::assert_json_snapshot!(json);
 }
+
+/// Returns the root-first stack of the profile's single sample as
+/// (function name, is inlined, is JS) triples.
+fn single_sample_stack(json: &serde_json::Value) -> Vec<(String, bool, bool)> {
+    const FRAME_IS_INLINED: u64 = 1 << 0;
+    const FUNC_IS_JS: u64 = 1 << 0;
+    let shared = &json["shared"];
+    let (stack_table, frame_table, func_table) = (
+        &shared["stackTable"],
+        &shared["frameTable"],
+        &shared["funcTable"],
+    );
+    let samples = &json["threads"][0]["samples"];
+    assert_eq!(samples["length"], 1);
+    let mut stack = samples["stack"][0].as_u64().unwrap() as usize;
+    let mut result = Vec::new();
+    loop {
+        let frame = stack_table["frame"][stack].as_u64().unwrap() as usize;
+        let func = frame_table["func"][frame].as_u64().unwrap() as usize;
+        let name = func_table["name"][func].as_u64().unwrap() as usize;
+        result.push((
+            shared["stringArray"][name].as_str().unwrap().to_string(),
+            frame_table["flags"][frame].as_u64().unwrap() & FRAME_IS_INLINED != 0,
+            func_table["flags"][func].as_u64().unwrap() & FUNC_IS_JS != 0,
+        ));
+        let prefix_offset = stack_table["prefixOffset"][stack].as_u64().unwrap() as usize;
+        if prefix_offset == 0 {
+            break;
+        }
+        stack -= prefix_offset;
+    }
+    result.reverse();
+    result
+}
+
+/// With `--jit-tier-frames`, the symbol information for an address in JIT code
+/// interleaves JS frames with frames for the compiled code. All frames for an
+/// address except the outermost one must be marked as inlined. Otherwise
+/// symbolicating the profile again would keep the old frames and add the
+/// looked-up frames a second time.
+#[test]
+fn resymbolicating_interleaved_jit_tier_frames_is_idempotent() {
+    let mut profile = Profile::new(
+        "test resymbolication",
+        ReferenceTimestamp::from_millis_since_unix_epoch(1636162232627.0),
+        SamplingInterval::from_millis(1),
+    );
+    let process = profile.add_process("test", 123, Timestamp::from_millis_since_reference(0.0));
+    let thread = profile.add_thread(
+        process,
+        12345,
+        Timestamp::from_millis_since_reference(0.0),
+        true,
+    );
+    let lib_handle = profile.add_lib(LibraryInfo {
+        name: "jit-123.dump".to_string(),
+        debug_name: "jit-123.dump".to_string(),
+        path: "/tmp/jit-123.dump".to_string(),
+        code_id: None,
+        debug_path: "/tmp/jit-123.dump".to_string(),
+        debug_id: DebugId::nil(),
+        arch: None,
+    });
+    let category = profile.handle_for_category(Category("JIT", CategoryColor::Green));
+    let frame = profile.handle_for_frame_with_address(
+        FrameAddress::RelativeAddressFromInstructionPointer(lib_handle, 0x1010),
+        category,
+        FrameFlags::empty(),
+    );
+    let stack = Some(profile.handle_for_stack(frame, None));
+    profile.add_sample(
+        thread,
+        Timestamp::from_millis_since_reference(1.0),
+        stack,
+        CpuDelta::ZERO,
+        1,
+    );
+
+    // The DFG code of `outer` has `inner` inlined into it. The frames are
+    // innermost first, and each JS frame has a frame for the compiled code
+    // below it.
+    let mut string_table = SymbolStringTable::new();
+    let file = string_table.index_for_string("https://example.com/script.js");
+    let tier_name = string_table.index_for_string("JSC-DFG: outer#abc");
+    let inner_name = string_table.index_for_string("inner");
+    let outer_name = string_table.index_for_string("outer");
+    let frame = |function_name, line, is_js| AddressFrame {
+        function_name,
+        file: Some(file),
+        line: Some(line),
+        col: None,
+        function_start_line: None,
+        function_start_col: None,
+        is_js,
+    };
+    let symbol_info = ProfileSymbolInfo {
+        lib_symbols: vec![LibSymbolInfo {
+            lib_handle,
+            sorted_addresses: vec![0x1010],
+            address_infos: vec![AddressInfo {
+                symbol_name: tier_name,
+                symbol_start_address: 0x1000,
+                symbol_size: Some(0x100),
+                frames: vec![
+                    frame(tier_name, 3, false),
+                    frame(inner_name, 3, true),
+                    frame(tier_name, 7, false),
+                    frame(outer_name, 7, true),
+                ],
+            }],
+        }],
+        string_table,
+    };
+
+    let expected = [
+        ("outer", false, true),
+        ("JSC-DFG: outer#abc", true, false),
+        ("inner", true, true),
+        ("JSC-DFG: outer#abc", true, false),
+    ]
+    .map(|(name, is_inlined, is_js)| (name.to_string(), is_inlined, is_js));
+
+    let profile = profile.make_symbolicated_profile(&symbol_info);
+    let first = profile_as_json_value(&profile);
+    assert_eq!(single_sample_stack(&first), expected);
+
+    // The symbolicated profile still knows the address, and looking it up
+    // again replaces the inlined frames instead of stacking new ones on top.
+    assert_eq!(
+        profile.native_frame_addresses_per_library(),
+        vec![(lib_handle, [0x1010].into_iter().collect())]
+    );
+    let profile = profile.make_symbolicated_profile(&symbol_info);
+    let second = profile_as_json_value(&profile);
+    assert_eq!(single_sample_stack(&second), expected);
+    assert_eq!(first["shared"], second["shared"]);
+}

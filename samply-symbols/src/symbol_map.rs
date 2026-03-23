@@ -428,6 +428,7 @@ fn finalize_lookup(kind: LookupKind, frames: Option<Vec<FrameDebugInfo>>) -> Loo
 /// delegates to the appropriate sub-machine.
 pub struct LoadSymbolMap<FT: FileTypes> {
     state: LoadSymbolMapState<FT>,
+    jit_tier_frames: bool,
 }
 
 enum LoadSymbolMapState<FT: FileTypes> {
@@ -471,7 +472,21 @@ impl<FT: FileTypes> LoadSymbolMap<FT> {
                 disambiguator,
                 pending,
             },
+            jit_tier_frames: false,
         }
+    }
+
+    /// For jitdump files: whether lookups report a frame for the JIT code below
+    /// each script function frame, such as a JS function. That frame's name is
+    /// the raw name of the JIT code, which usually names the tier, for example
+    /// "JSC-DFG: f#abc". By default, lookups only report the script function
+    /// frames, with the tier prefix stripped from the name.
+    ///
+    /// The JIT code frame is repeated below every inlined script function, so
+    /// that frames alternate between script functions and JIT code.
+    pub fn with_jit_tier_frames(mut self, jit_tier_frames: bool) -> Self {
+        self.jit_tier_frames = jit_tier_frames;
+        self
     }
 
     /// Construct a state machine for loading a symbol map for a dylib in a
@@ -483,6 +498,7 @@ impl<FT: FileTypes> LoadSymbolMap<FT> {
                 sm,
                 dyld_cache_path,
             },
+            jit_tier_frames: false,
         }
     }
 
@@ -691,6 +707,7 @@ impl<FT: FileTypes> LoadSymbolMap<FT> {
             self.state = LoadSymbolMapState::Done(jitdump::get_symbol_map_for_jitdump::<FT>(
                 file_contents,
                 file_location,
+                self.jit_tier_frames,
             ));
         } else {
             self.state = LoadSymbolMapState::Done(Err(Error::InvalidInputError(

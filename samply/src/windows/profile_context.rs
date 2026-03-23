@@ -2060,6 +2060,7 @@ impl ProfileContext {
                 kernel_category.into(),
                 &mut stack_frame_scratch_buf,
                 &self.unresolved_stacks,
+                self.profile_creation_props.jit_tier_frames,
             )
         }
 

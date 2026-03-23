@@ -24,6 +24,7 @@ pub struct SymbolManagerConfig {
     pub(crate) extra_symbol_directories: Vec<PathBuf>,
     pub(crate) simpleperf_binary_cache_directories: Vec<PathBuf>,
     pub(crate) user_agent: Option<String>,
+    pub(crate) jit_tier_frames: bool,
 }
 
 impl SymbolManagerConfig {
@@ -178,6 +179,16 @@ impl SymbolManagerConfig {
     ) -> Self {
         self.debuginfod_servers
             .push((base_url.into(), cache_dir.into()));
+        self
+    }
+
+    /// Whether symbolication of jitdump files reports a frame for the JIT code below
+    /// each script function frame, such as a JS function. That frame has the raw
+    /// name of the JIT code, which usually names the tier, for example
+    /// "JSC-DFG: f#abc". It is repeated below every inlined function. Defaults to
+    /// `false`, which only reports the script function frames.
+    pub fn jit_tier_frames(mut self, jit_tier_frames: bool) -> Self {
+        self.jit_tier_frames = jit_tier_frames;
         self
     }
 

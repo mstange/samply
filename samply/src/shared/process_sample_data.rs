@@ -68,6 +68,7 @@ impl ProcessSampleData {
         kernel_category: SubcategoryHandle,
         stack_frame_scratch_buf: &mut Vec<StackFrame>,
         stacks: &UnresolvedStacks,
+        jit_tier_frames: bool,
     ) {
         let ProcessSampleData {
             process_handle,
@@ -84,7 +85,8 @@ impl ProcessSampleData {
         if let Some(perf_map_mappings) = perf_map_mappings {
             lib_mappings_hierarchy.add_perf_map_mappings(perf_map_mappings);
         }
-        let mut stack_converter = StackConverter::new(user_category, kernel_category);
+        let mut stack_converter =
+            StackConverter::new(user_category, kernel_category, jit_tier_frames);
         let samples = unresolved_samples.into_inner();
         for sample in samples {
             lib_mappings_hierarchy.process_ops(sample.timestamp_mono);

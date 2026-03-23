@@ -262,6 +262,11 @@ struct KnownLibs {
 }
 
 impl FileResolver {
+    /// See [`SymbolManagerConfig::jit_tier_frames`].
+    pub(crate) fn jit_tier_frames(&self) -> bool {
+        self.config.jit_tier_frames
+    }
+
     pub fn with_config(config: SymbolManagerConfig) -> Self {
         let observer = Arc::new(FileResolverDownloaderObserver::new());
         let downloader = Arc::new(match config.user_agent.as_deref() {

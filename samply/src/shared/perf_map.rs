@@ -1,11 +1,13 @@
 use std::sync::Arc;
 
 use debugid::DebugId;
-use fxprof_processed_profile::{LibMappings, LibraryInfo, Profile, Symbol, SymbolTable};
+use fxprof_processed_profile::{
+    LibMappings, LibraryInfo, Profile, SourceLocation, Symbol, SymbolTable,
+};
 
 use super::jit_category_manager::JitCategoryManager;
 use super::jit_function_recycler::JitFunctionRecycler;
-use super::lib_mappings::LibMappingInfo;
+use super::lib_mappings::{JitSymbolInfo, LibMappingInfo};
 
 fn process_perf_map_line(line: &str) -> Option<(u64, u64, &str)> {
     let mut split = line.splitn(3, ' ');
@@ -97,6 +99,16 @@ pub fn try_load_perf_map(
         let (category, js_frame) =
             jit_category_manager.classify_jit_symbol(symbol_name, None, profile);
 
+        // Put the symbol on the frames directly, so that the stack converter can
+        // replace its name with the JS function name.
+        let symbol = JitSymbolInfo {
+            lib_handle,
+            name: profile.handle_for_string(symbol_name),
+            symbol_address: relative_address,
+            symbol_size: Some(code_size),
+            source_location: SourceLocation::default(),
+        };
+
         // Add this function to the JIT lib mappings so that it can be consulted for
         // category information, JS function prepending, and to translate the absolute
         // address into a relative address.
@@ -104,7 +116,8 @@ pub fn try_load_perf_map(
             start_address,
             end_address,
             relative_address,
-            LibMappingInfo::new_jit_function(lib_handle, category, js_frame),
+            LibMappingInfo::new_jit_function(lib_handle, category, js_frame)
+                .with_jit_symbol(symbol),
         );
     }
 

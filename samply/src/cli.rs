@@ -279,6 +279,15 @@ pub struct SymbolArgs {
     /// Extra directory containing symbol files, with the directory structure used by simpleperf's scripts
     #[arg(long)]
     pub simpleperf_binary_cache: Option<PathBuf>,
+
+    /// Show the JIT code of JS functions as separate frames. By default, a JIT
+    /// frame of a JS function is shown as a frame of that function. With this
+    /// flag, each JS function frame gets a frame below it with the raw name of
+    /// the JIT code, which names the tier, for example "Baseline: f". Inlined
+    /// functions get such a frame too, with the name of the code they were
+    /// inlined into.
+    #[arg(long)]
+    pub jit_tier_frames: bool,
 }
 
 #[derive(Debug, Args, Clone)]
@@ -397,8 +406,11 @@ impl ImportArgs {
     pub fn profile_creation_props(&self) -> ProfileCreationProps {
         let filename = self.file.file_name().unwrap_or(self.file.as_os_str());
         let fallback_profile_name = filename.to_string_lossy().into();
-        self.profile_creation_args
-            .profile_creation_props_with_fallback_name(fallback_profile_name)
+        let mut props = self
+            .profile_creation_args
+            .profile_creation_props_with_fallback_name(fallback_profile_name);
+        props.jit_tier_frames = self.symbol_args.jit_tier_frames;
+        props
     }
 
     // TODO: Use for perf.data import
@@ -516,8 +528,11 @@ impl RecordArgs {
                 filename.to_string_lossy().into()
             }
         };
-        self.profile_creation_args
-            .profile_creation_props_with_fallback_name(fallback_profile_name)
+        let mut props = self
+            .profile_creation_args
+            .profile_creation_props_with_fallback_name(fallback_profile_name);
+        props.jit_tier_frames = self.symbol_args.jit_tier_frames;
+        props
     }
 }
 
@@ -557,6 +572,8 @@ impl ProfileCreationArgs {
             presymbolicate: self.presymbolicate,
             should_emit_jit_markers: self.jit_markers,
             should_emit_cswitch_markers: self.cswitch_markers,
+            // Set from SymbolArgs by the callers which have them.
+            jit_tier_frames: false,
             coreclr: self.coreclr_profile_props(),
             #[cfg(target_os = "windows")]
             unknown_event_markers: self.unknown_event_markers,
@@ -618,6 +635,7 @@ impl SymbolArgs {
         if let Some(cache) = &self.simpleperf_binary_cache {
             base.simpleperf_binary_cache = Some(cache.clone());
         }
+        base.jit_tier_frames |= self.jit_tier_frames;
         base
     }
 }

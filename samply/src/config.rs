@@ -151,6 +151,7 @@ impl SymbolsConfig {
             eviction: self.eviction(),
             use_debuginfod: self.use_debuginfod,
             respect_nt_symbol_path: self.respect_nt_symbol_path,
+            jit_tier_frames: false,
         }
     }
 }

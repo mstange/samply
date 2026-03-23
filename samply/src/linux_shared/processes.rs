@@ -235,6 +235,7 @@ impl<A: Arch> Processes<A> {
         unresolved_stacks: &UnresolvedStacks,
         jit_category_manager: &mut JitCategoryManager,
         timestamp_converter: &TimestampConverter,
+        jit_tier_frames: bool,
     ) {
         // Gather the ProcessSampleData from any processes which are still alive at the end of profiling.
         for process in self.processes_by_pid.into_values() {
@@ -259,6 +260,7 @@ impl<A: Arch> Processes<A> {
                 kernel_category,
                 &mut stack_frame_scratch_buf,
                 unresolved_stacks,
+                jit_tier_frames,
             );
         }
     }

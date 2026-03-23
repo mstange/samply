@@ -624,11 +624,15 @@ pub struct JitDumpIndexEntry {
     pub code_bytes_len: u64,
 }
 
+/// If `jit_tier_frames` is true, lookups report a frame with the raw name of the
+/// JIT code below each script function frame. See
+/// [`LoadSymbolMap::with_jit_tier_frames`](crate::LoadSymbolMap::with_jit_tier_frames).
 pub fn get_symbol_map_for_jitdump<FT: FileTypes>(
     file_contents: FileContentsWrapper<FT::F>,
     file_location: FT::FL,
+    jit_tier_frames: bool,
 ) -> Result<SymbolMap<FT>, Error> {
-    let outer = JitDumpSymbolMapOuter::new(file_contents)?;
+    let outer = JitDumpSymbolMapOuter::new(file_contents, jit_tier_frames)?;
     let symbol_map = JitDumpSymbolMap(Yoke::attach_to_cart(Box::new(outer), |outer| {
         outer.make_symbol_map()
     }));
@@ -648,19 +652,25 @@ impl<T: FileContents> GetInnerSymbolMap for JitDumpSymbolMap<T> {
 pub struct JitDumpSymbolMapOuter<T: FileContents> {
     data: FileContentsWrapper<T>,
     index: JitDumpIndex,
+    jit_tier_frames: bool,
 }
 
 impl<T: FileContents> JitDumpSymbolMapOuter<T> {
-    pub fn new(data: FileContentsWrapper<T>) -> Result<Self, Error> {
+    pub fn new(data: FileContentsWrapper<T>, jit_tier_frames: bool) -> Result<Self, Error> {
         let cursor = FileContentsCursor::new(&data);
         let reader = JitDumpReader::new(cursor)?;
         let index = JitDumpIndex::from_reader(reader).map_err(Error::JitDumpFileReading)?;
-        Ok(Self { data, index })
+        Ok(Self {
+            data,
+            index,
+            jit_tier_frames,
+        })
     }
 
     pub fn make_symbol_map(&self) -> JitDumpSymbolMapInnerWrapper<'_> {
         let inner = JitDumpSymbolMapInner {
             index: &self.index,
+            jit_tier_frames: self.jit_tier_frames,
             cache: Mutex::new(JitDumpSymbolMapCache::new(
                 &self.data,
                 &self.index,
@@ -673,6 +683,8 @@ impl<T: FileContents> JitDumpSymbolMapOuter<T> {
 
 struct JitDumpSymbolMapInner<'a, T: FileContents> {
     index: &'a JitDumpIndex,
+    /// Whether to put a frame with the raw JIT code name below each script frame.
+    jit_tier_frames: bool,
     cache: Mutex<JitDumpSymbolMapCache<'a, T>>,
 }
 
@@ -691,6 +703,32 @@ struct JitDumpSymbolMapCacheInner<'a, T: FileContents> {
     debug_infos: HashMap<usize, JitDumpDebugInfoEnum<'a>>,
     data: &'a FileContentsWrapper<T>,
     index: &'a JitDumpIndex,
+}
+
+/// Puts a frame named `jit_code_name` below each script frame in `frames`, which
+/// are ordered from the innermost to the outermost frame. The new frame stands
+/// for the JIT code, and its name usually names the tier, for example
+/// "JSC-DFG: f#abc". It has the location of the script frame above it. For an
+/// inlined function, it names the code of the outer function that it was
+/// inlined into.
+fn add_jit_tier_frames(
+    frames: Vec<FrameDebugInfo>,
+    jit_code_name: FunctionNameHandle,
+) -> Vec<FrameDebugInfo> {
+    let mut result = Vec::with_capacity(frames.len() * 2);
+    for frame in frames {
+        if frame.is_script {
+            result.push(FrameDebugInfo {
+                function: Some(jit_code_name),
+                function_start_line: None,
+                function_start_column: None,
+                is_script: false,
+                ..frame.clone()
+            });
+        }
+        result.push(frame);
+    }
+    result
 }
 
 #[derive(Debug)]
@@ -801,13 +839,21 @@ impl<'a, T: FileContents> JitDumpSymbolMapInner<'a, T> {
 
         let name_bytes = cache_inner.get_function_name(index)?;
         let name_str = String::from_utf8_lossy(name_bytes);
-        let frames = Self::get_frames(
+        let mut frames = Self::get_frames(
             cache_inner,
             string_interner,
             index,
             &name_str,
             offset_relative_to_symbol,
         );
+        if self.jit_tier_frames {
+            if let Some(FramesLookupResult::Available(script_frames)) = frames {
+                frames = Some(FramesLookupResult::Available(add_jit_tier_frames(
+                    script_frames,
+                    string_interner.0.intern_cow(name_str.clone()).into(),
+                )));
+            }
+        }
 
         let name = string_interner.0.intern_cow(name_str);
         let symbol = SymbolInfo {
@@ -867,6 +913,7 @@ impl<'a, T: FileContents> JitDumpSymbolMapInner<'a, T> {
             has_any_frame_info = true;
             let function_name = string_interner.0.intern_owned(function_name_str);
             frame.function = Some(function_name.into());
+            frame.is_script = true;
             if let Some(raw_filename) = raw_filename {
                 let file_info = extract_file_info(raw_filename);
                 let file = string_interner.0.intern_owned(file_info.filename);
@@ -1093,5 +1140,103 @@ mod debug_info_tests {
         )
         .unwrap();
         assert_eq!(frames.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod jit_tier_frame_tests {
+    use super::JitDumpSymbolMapOuter;
+    use crate::shared::{FileContentsWrapper, FramesLookupResult, LookupAddress};
+
+    fn u32s(out: &mut Vec<u8>, values: &[u32]) {
+        for v in values {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn u64s(out: &mut Vec<u8>, values: &[u64]) {
+        for v in values {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn record(out: &mut Vec<u8>, id: u32, body: &[u8]) {
+        u32s(out, &[id, (16 + body.len()) as u32]);
+        u64s(out, &[0]);
+        out.extend_from_slice(body);
+    }
+
+    /// A jitdump file with one code load named "JSC-DFG: outer#abc". Its code
+    /// is in `outer`, line 7, and in `inner`, line 3, which `outer` inlined.
+    fn jitdump_with_inlined_function() -> Vec<u8> {
+        let mut file = Vec::new();
+        // Header: magic, version, total_size, elf_mach, pad1, pid, timestamp, flags.
+        u32s(&mut file, &[0x4A695444, 1, 40, 183, 0, 1234]);
+        u64s(&mut file, &[0, 0]);
+
+        let mut debug_info = Vec::new();
+        // code_addr, code_offset_count, source_position_count, string_count,
+        // source_position_size.
+        u64s(&mut debug_info, &[0x1000, 1, 2, 3, 32]);
+        // Code offset 0 maps to source position 0.
+        u32s(&mut debug_info, &[0, 0]);
+        // caller, name, file, start line, start col, line, col, flags (IS_SCRIPT).
+        u32s(&mut debug_info, &[1, 0, 2, 2, 1, 3, 5, 1]);
+        u32s(&mut debug_info, &[u32::MAX, 1, 2, 6, 1, 7, 9, 1]);
+        debug_info.extend_from_slice(b"inner\0outer\0file.js\0");
+        record(&mut file, u32::from_le_bytes(*b"SJdi"), &debug_info);
+
+        let mut code_load = Vec::new();
+        u32s(&mut code_load, &[1234, 1234]);
+        // vma, code_addr, code_size, code_index.
+        u64s(&mut code_load, &[0x1000, 0x1000, 16, 0]);
+        code_load.extend_from_slice(b"JSC-DFG: outer#abc\0");
+        code_load.extend_from_slice(&[0; 16]);
+        record(&mut file, 0, &code_load);
+        file
+    }
+
+    /// Returns (function name, line, is_script) for each frame, innermost first.
+    fn frames(jit_tier_frames: bool) -> Vec<(String, Option<u32>, bool)> {
+        let data = FileContentsWrapper::new(jitdump_with_inlined_function());
+        let outer = JitDumpSymbolMapOuter::new(data, jit_tier_frames).unwrap();
+        let symbol_map = outer.make_symbol_map();
+        let symbol_map = &symbol_map.0;
+        let info = symbol_map.lookup_sync(LookupAddress::Relative(4)).unwrap();
+        let Some(FramesLookupResult::Available(frames)) = info.frames else {
+            panic!("no frames");
+        };
+        frames
+            .iter()
+            .map(|f| {
+                let name = symbol_map.resolve_function_name(f.function.unwrap());
+                (name.into_owned(), f.line_number, f.is_script)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn script_frames_only_by_default() {
+        assert_eq!(
+            frames(false),
+            [
+                ("inner".to_owned(), Some(3), true),
+                ("outer".to_owned(), Some(7), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn jit_tier_frame_below_every_script_frame() {
+        let tier = "JSC-DFG: outer#abc".to_owned();
+        assert_eq!(
+            frames(true),
+            [
+                (tier.clone(), Some(3), false),
+                ("inner".to_owned(), Some(3), true),
+                (tier, Some(7), false),
+                ("outer".to_owned(), Some(7), true),
+            ]
+        );
     }
 }

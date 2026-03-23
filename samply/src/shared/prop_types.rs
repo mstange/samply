@@ -105,6 +105,9 @@ pub struct ProfileCreationProps {
     /// Whether to replace the numbers in the labels of per-CPU samples.
     #[allow(dead_code)]
     pub per_cpu_labels_without_numbers: bool,
+    /// Keep JIT frames of JS functions as separate frames, so that the JIT tier
+    /// stays visible. Same as `SymbolProps::jit_tier_frames`.
+    pub jit_tier_frames: bool,
 }
 
 impl ProfileCreationProps {
@@ -162,4 +165,6 @@ pub struct SymbolProps {
     pub use_debuginfod: bool,
     /// Respect the `_NT_SYMBOL_PATH` environment variable
     pub respect_nt_symbol_path: bool,
+    /// Report a frame for the JIT code below each JS function frame of jitdump code
+    pub jit_tier_frames: bool,
 }

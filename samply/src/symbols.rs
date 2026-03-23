@@ -64,7 +64,8 @@ fn create_symbol_manager_config(symbol_props: SymbolProps) -> SymbolManagerConfi
     let mut config = SymbolManagerConfig::new()
         .respect_nt_symbol_path(symbol_props.respect_nt_symbol_path)
         .use_debuginfod(use_debuginfod)
-        .use_spotlight(true);
+        .use_spotlight(true)
+        .jit_tier_frames(symbol_props.jit_tier_frames);
 
     if let Some(symbols_dir) = symbols_dir {
         config = config.debuginfod_cache_dir_if_not_installed(symbols_dir.join("debuginfod"));
