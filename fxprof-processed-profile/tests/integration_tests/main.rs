@@ -2,6 +2,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use debugid::DebugId;
+use fxprof_processed_profile::symbol_info::{
+    AddressFrame, AddressInfo, LibSymbolInfo, ProfileSymbolInfo, SymbolStringTable,
+};
 use fxprof_processed_profile::{
     Category, CategoryColor, CounterDisplayConfig, CpuDelta, FlowId, FrameAddress, FrameFlags,
     GraphColor, LibraryInfo, Marker, MarkerField, MarkerFieldPIICategory, MarkerGraph,
@@ -482,4 +485,143 @@ fn test_flow_marker_fields() {
     );
 
     insta::assert_json_snapshot!(profile_as_json_value(&profile));
+}
+
+#[test]
+fn symbolicated_profile_with_source_locations() {
+    let mut profile = Profile::new(
+        "test symbolication",
+        ReferenceTimestamp::from_millis_since_unix_epoch(1636162232627.0),
+        SamplingInterval::from_millis(1),
+    );
+    let process = profile.add_process("test", 123, Timestamp::from_millis_since_reference(0.0));
+    let thread = profile.add_thread(
+        process,
+        12345,
+        Timestamp::from_millis_since_reference(0.0),
+        true,
+    );
+
+    let lib_handle = profile.add_lib(LibraryInfo {
+        name: "mylib".to_string(),
+        debug_name: "mylib".to_string(),
+        path: "/home/mstange/mylib".to_string(),
+        code_id: Some("510d0a5c19eadf8043f203b4525be9be3dcb9554".to_string()),
+        debug_path: "/home/mstange/mylib".to_string(),
+        debug_id: DebugId::from_breakpad("5C0A0D51EA1980DF43F203B4525BE9BE0").unwrap(),
+        arch: None,
+    });
+
+    // Create an unsymbolicated profile with two native frames, one of which
+    // will symbolicate to an inline stack of two frames.
+    let category = profile.handle_for_category(Category("Regular", CategoryColor::Blue));
+    let frames = [0x1234, 0x2345].map(|rva| {
+        profile.handle_for_frame_with_address(
+            FrameAddress::RelativeAddressFromInstructionPointer(lib_handle, rva),
+            category,
+            FrameFlags::empty(),
+        )
+    });
+    let mut iter = frames.into_iter();
+    let stack = profile.handle_for_stack_frames(|_| iter.next());
+    profile.add_sample(
+        thread,
+        Timestamp::from_millis_since_reference(1.0),
+        stack,
+        CpuDelta::ZERO,
+        1,
+    );
+
+    assert_eq!(
+        profile.native_frame_addresses_per_library(),
+        vec![(lib_handle, [0x1234, 0x2345].into_iter().collect())]
+    );
+
+    // Symbolicate, supplying line + column for each frame and the function's
+    // start line + column for each function.
+    let mut string_table = SymbolStringTable::new();
+    let file = string_table.index_for_string("/home/mstange/mylib.c");
+    let outer_name = string_table.index_for_string("outer_function");
+    let inner_name = string_table.index_for_string("inlined_function");
+    let other_name = string_table.index_for_string("other_function");
+    let symbol_info = ProfileSymbolInfo {
+        lib_symbols: vec![LibSymbolInfo {
+            lib_handle,
+            sorted_addresses: vec![0x1234, 0x2345],
+            address_infos: vec![
+                AddressInfo {
+                    symbol_name: outer_name,
+                    symbol_start_address: 0x1200,
+                    symbol_size: Some(0x100),
+                    // Innermost frame first.
+                    frames: vec![
+                        AddressFrame {
+                            function_name: inner_name,
+                            file: Some(file),
+                            line: Some(42),
+                            col: Some(9),
+                            function_start_line: Some(40),
+                            function_start_col: Some(1),
+                        },
+                        AddressFrame {
+                            function_name: outer_name,
+                            file: Some(file),
+                            line: Some(17),
+                            col: Some(5),
+                            function_start_line: Some(12),
+                            function_start_col: Some(1),
+                        },
+                    ],
+                },
+                AddressInfo {
+                    symbol_name: other_name,
+                    symbol_start_address: 0x2300,
+                    symbol_size: Some(0x80),
+                    frames: vec![AddressFrame {
+                        function_name: other_name,
+                        file: Some(file),
+                        line: Some(200),
+                        col: None,
+                        function_start_line: Some(195),
+                        function_start_col: None,
+                    }],
+                },
+            ],
+        }],
+        string_table,
+    };
+    let mut profile = profile.make_symbolicated_profile(&symbol_info);
+    profile.set_symbolicated(true);
+
+    let json = profile_as_json_value(&profile);
+
+    // The frame table should have the line + column of each frame, and the func
+    // table should have the start line + column of each function. A missing
+    // value is stored as 0, and its HAS_LINE / HAS_COLUMN flag bit is unset.
+    const HAS_LINE: u64 = 1 << 4;
+    const HAS_COLUMN: u64 = 1 << 5;
+    let line_and_column_flags = |flags: &serde_json::Value| -> Vec<u64> {
+        flags
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f.as_u64().unwrap() & (HAS_LINE | HAS_COLUMN))
+            .collect()
+    };
+    let frame_table = &json["shared"]["frameTable"];
+    assert_eq!(frame_table["line"], serde_json::json!([17, 42, 200]));
+    assert_eq!(frame_table["column"], serde_json::json!([5, 9, 0]));
+    assert_eq!(
+        line_and_column_flags(&frame_table["flags"]),
+        [HAS_LINE | HAS_COLUMN, HAS_LINE | HAS_COLUMN, HAS_LINE]
+    );
+    let func_table = &json["shared"]["funcTable"];
+    assert_eq!(func_table["lineNumber"], serde_json::json!([12, 40, 195]));
+    assert_eq!(func_table["columnNumber"], serde_json::json!([1, 1, 0]));
+    assert_eq!(
+        line_and_column_flags(&func_table["flags"]),
+        [HAS_LINE | HAS_COLUMN, HAS_LINE | HAS_COLUMN, HAS_LINE]
+    );
+
+    insta::assert_json_snapshot!(json);
 }

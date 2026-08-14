@@ -1,0 +1,280 @@
+---
+source: fxprof-processed-profile/tests/integration_tests/main.rs
+expression: json
+---
+{
+  "counters": [],
+  "libs": [
+    {
+      "arch": null,
+      "breakpadId": "5C0A0D51EA1980DF43F203B4525BE9BE0",
+      "codeId": "510d0a5c19eadf8043f203b4525be9be3dcb9554",
+      "debugName": "mylib",
+      "debugPath": "/home/mstange/mylib",
+      "name": "mylib",
+      "path": "/home/mstange/mylib"
+    }
+  ],
+  "meta": {
+    "categories": [
+      {
+        "color": "grey",
+        "name": "Other",
+        "subcategories": [
+          "Other"
+        ]
+      },
+      {
+        "color": "blue",
+        "name": "Regular",
+        "subcategories": [
+          "Other"
+        ]
+      }
+    ],
+    "debug": false,
+    "extensions": {
+      "baseURL": [],
+      "id": [],
+      "length": 0,
+      "name": []
+    },
+    "interval": 1,
+    "markerSchema": [],
+    "pausedRanges": [],
+    "preprocessedProfileVersion": 75,
+    "processType": 0,
+    "product": "test symbolication",
+    "sampleUnits": {
+      "eventDelay": "ms",
+      "threadCPUDelta": "µs",
+      "time": "ms"
+    },
+    "sourceCodeIsNotOnSearchfox": true,
+    "startTime": 1636162232627,
+    "symbolicated": true,
+    "usesOnlyOneStackType": true,
+    "version": 24
+  },
+  "pages": [],
+  "profilerOverhead": [],
+  "shared": {
+    "frameTable": {
+      "address": [
+        4660,
+        4660,
+        9029
+      ],
+      "category": [
+        1,
+        1,
+        1
+      ],
+      "column": [
+        5,
+        9,
+        0
+      ],
+      "flags": [
+        62,
+        63,
+        30
+      ],
+      "func": [
+        0,
+        1,
+        2
+      ],
+      "innerWindowID": [
+        0,
+        0,
+        0
+      ],
+      "length": 3,
+      "lib": [
+        0,
+        0,
+        0
+      ],
+      "line": [
+        17,
+        42,
+        200
+      ],
+      "nativeSymbol": [
+        0,
+        0,
+        1
+      ],
+      "originalLocation": [
+        0,
+        0,
+        0
+      ],
+      "subcategory": [
+        0,
+        0,
+        0
+      ]
+    },
+    "funcTable": {
+      "columnNumber": [
+        1,
+        1,
+        0
+      ],
+      "flags": [
+        60,
+        60,
+        28
+      ],
+      "length": 3,
+      "lineNumber": [
+        12,
+        40,
+        195
+      ],
+      "name": [
+        3,
+        5,
+        6
+      ],
+      "originalLocation": [
+        0,
+        0,
+        0
+      ],
+      "resource": [
+        0,
+        0,
+        0
+      ],
+      "source": [
+        0,
+        0,
+        0
+      ]
+    },
+    "nativeSymbols": {
+      "address": [
+        4608,
+        8960
+      ],
+      "functionSize": [
+        256,
+        128
+      ],
+      "length": 2,
+      "libIndex": [
+        0,
+        0
+      ],
+      "name": [
+        3,
+        6
+      ]
+    },
+    "resourceTable": {
+      "host": [
+        null
+      ],
+      "length": 1,
+      "name": [
+        0
+      ],
+      "type": [
+        1
+      ]
+    },
+    "sourceLocationTable": {
+      "column": [],
+      "length": 0,
+      "line": [],
+      "source": []
+    },
+    "sources": {
+      "content": [
+        null
+      ],
+      "filename": [
+        4
+      ],
+      "id": [
+        null
+      ],
+      "length": 1,
+      "sourceMapURL": [
+        null
+      ],
+      "startColumn": [
+        1
+      ],
+      "startLine": [
+        1
+      ]
+    },
+    "stackTable": {
+      "frame": [
+        0,
+        1,
+        2
+      ],
+      "length": 3,
+      "prefixOffset": [
+        0,
+        1,
+        1
+      ]
+    },
+    "stringArray": [
+      "mylib",
+      "0x1234",
+      "0x2345",
+      "outer_function",
+      "/home/mstange/mylib.c",
+      "inlined_function",
+      "other_function"
+    ]
+  },
+  "threads": [
+    {
+      "isMainThread": true,
+      "markers": {
+        "category": [],
+        "data": [],
+        "endTime": [],
+        "length": 0,
+        "name": [],
+        "phase": [],
+        "startTime": []
+      },
+      "name": "test",
+      "pausedRanges": [],
+      "pid": "123",
+      "processName": "test",
+      "processShutdownTime": null,
+      "processStartupTime": 0,
+      "processType": "default",
+      "registerTime": 0,
+      "samples": {
+        "length": 1,
+        "stack": [
+          2
+        ],
+        "threadCPUDelta": [
+          0
+        ],
+        "timeDeltas": [
+          1
+        ],
+        "weight": [
+          1
+        ],
+        "weightType": "samples"
+      },
+      "showMarkersInTimeline": false,
+      "tid": "12345",
+      "unregisterTime": null
+    }
+  ]
+}
