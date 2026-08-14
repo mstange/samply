@@ -37,6 +37,7 @@ impl Iterator for Addrs<'_> {
 fn print_loc(
     file: &Option<wholesym::SourceFilePath>,
     line: Option<u32>,
+    col: Option<u32>,
     basenames: bool,
     llvm: bool,
 ) {
@@ -49,7 +50,8 @@ fn print_loc(
         };
         print!("{path}:");
         if llvm {
-            print!("{}:0", line.unwrap_or(0));
+            // llvm-symbolizer prints file:line:col, with 0 for unknown values.
+            print!("{}:{}", line.unwrap_or(0), col.unwrap_or(0));
         } else if let Some(line) = line {
             print!("{line}");
         } else {
@@ -219,7 +221,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let path = frame
                             .file_path
                             .map(|p| symbol_map.resolve_source_file_path(p));
-                        print_loc(&path, frame.line_number, basenames, llvm);
+                        print_loc(
+                            &path,
+                            frame.line_number,
+                            frame.column_number,
+                            basenames,
+                            llvm,
+                        );
 
                         printed_anything = true;
 
@@ -231,7 +239,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let path = frame
                         .file_path
                         .map(|p| symbol_map.resolve_source_file_path(p));
-                    print_loc(&path, frame.line_number, basenames, llvm);
+                    print_loc(
+                        &path,
+                        frame.line_number,
+                        frame.column_number,
+                        basenames,
+                        llvm,
+                    );
                     printed_anything = true;
                 }
             } else {
