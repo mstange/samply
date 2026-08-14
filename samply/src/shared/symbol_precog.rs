@@ -79,6 +79,15 @@ struct InternedFrameDebugInfo {
     function: Option<StringTableIndex>,
     file: Option<StringTableIndex>,
     line: Option<u32>,
+
+    #[serde(default)]
+    col: Option<u32>,
+
+    #[serde(default)]
+    function_start_line: Option<u32>,
+
+    #[serde(default)]
+    function_start_col: Option<u32>,
 }
 
 #[derive(Clone, Deserialize, Hash, PartialEq, Eq)]
@@ -192,8 +201,16 @@ impl wholesym::samply_symbols::SymbolMapTrait for PrecogLibraySymbolMap {
                                     file_path: frame.file.map(|file| {
                                         self.generation.source_file_handle(file.into())
                                     }),
-                                    line_number: frame.line,
-                                    ..Default::default()
+                                    // In the sidecar file, as in the profile
+                                    // format, 0 means unknown.
+                                    line_number: frame.line.filter(|&v| v != 0),
+                                    column_number: frame.col.filter(|&v| v != 0),
+                                    function_start_line: frame
+                                        .function_start_line
+                                        .filter(|&v| v != 0),
+                                    function_start_column: frame
+                                        .function_start_col
+                                        .filter(|&v| v != 0),
                                 })
                                 .collect(),
                         )
@@ -248,5 +265,58 @@ impl PrecogSymbolInfo {
         let string_table = Arc::new(string_table);
         data.into_iter()
             .map(move |lib_data| PrecogLibraySymbolMap::new(lib_data, string_table.clone()))
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use wholesym::samply_symbols::SymbolMapTrait;
+    use wholesym::{FramesLookupResult, LookupAddress};
+
+    use super::PrecogSymbolInfo;
+
+    #[test]
+    fn zero_means_unknown() {
+        let json = r#"{
+            "string_table": ["f", "file.c"],
+            "data": [{
+                "debug_name": "lib",
+                "debug_id": "00000000000000000000000000000000",
+                "code_id": "",
+                "symbol_table": [{
+                    "rva": 16,
+                    "size": 16,
+                    "symbol": 0,
+                    "frames": [
+                        { "function": 0, "file": 1, "line": 0, "col": 0,
+                          "function_start_line": 0, "function_start_col": 0 },
+                        { "function": 0, "file": 1, "line": 3, "col": 4,
+                          "function_start_line": 1, "function_start_col": 2 }
+                    ]
+                }],
+                "known_addresses": [[20, 0]]
+            }]
+        }"#;
+        let info: PrecogSymbolInfo = serde_json::from_str(json).unwrap();
+        let symbol_map = info.into_iter().next().unwrap();
+        let address_info = symbol_map.lookup_sync(LookupAddress::Relative(20)).unwrap();
+        let Some(FramesLookupResult::Available(frames)) = address_info.frames else {
+            panic!("no frames");
+        };
+        let positions: Vec<_> = frames
+            .iter()
+            .map(|f| {
+                (
+                    f.line_number,
+                    f.column_number,
+                    f.function_start_line,
+                    f.function_start_column,
+                )
+            })
+            .collect();
+        assert_eq!(
+            positions,
+            [(None, None, None, None), (Some(3), Some(4), Some(1), Some(2))]
+        );
     }
 }
