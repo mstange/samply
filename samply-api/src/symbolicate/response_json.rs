@@ -307,6 +307,9 @@ impl<'a> ResponseInlineFrame<'a> {
         if let Some(function_start_col) = self.0.function_start_column.and_then(NonZeroU32::new) {
             map.serialize_entry("function_start_col", &function_start_col)?;
         }
+        if self.0.is_script {
+            map.serialize_entry("is_script", &true)?;
+        }
         Ok(())
     }
 }

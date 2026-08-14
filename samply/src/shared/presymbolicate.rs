@@ -52,24 +52,31 @@ impl<'a> StringTableAdapterForSymbolTable<'a> {
     }
 }
 
+/// Frames without a function name get the symbol name, as in the
+/// /symbolicate/v5 response, so that their file, line and is_script flag
+/// aren't lost.
 fn convert_address_frame(
     frame: &wholesym::FrameDebugInfo,
+    symbol_name: SymbolStringIndex,
     strtab: &mut StringTableAdapterForSymbolTable,
-) -> Option<ProfileAddressFrame> {
-    let function_handle = frame.function?;
-    let function_name = strtab.map_function_name(function_handle);
+) -> ProfileAddressFrame {
+    let function_name = match frame.function {
+        Some(function_handle) => strtab.map_function_name(function_handle),
+        None => symbol_name,
+    };
     let file = frame
         .file_path
         .map(|handle| strtab.map_source_file_path(handle));
 
-    Some(ProfileAddressFrame {
+    ProfileAddressFrame {
         function_name,
         file,
         line: frame.line_number,
         col: frame.column_number,
         function_start_line: frame.function_start_line,
         function_start_col: frame.function_start_column,
-    })
+        is_js: frame.is_script,
+    }
 }
 
 fn convert_address_info(
@@ -83,7 +90,7 @@ fn convert_address_info(
         .map(|frames| {
             frames
                 .iter()
-                .flat_map(|frame| convert_address_frame(frame, strtab))
+                .map(|frame| convert_address_frame(frame, symbol_name, strtab))
                 .collect()
         })
         .unwrap_or_default();

@@ -457,6 +457,16 @@ fn create_symbolicated_frames_for_frame(
     // seen before - it didn't contain any frames at all from lib before
     // `create_symbolicated_frames` was called.
     CompactFrameSequence::from_iter(frame_iter.enumerate().map(|(inline_depth, frame)| {
+        // The old frame's IS_JS flag describes the outermost function at this
+        // address. It may have come from an earlier symbolication of this
+        // address, so only the outermost frame keeps it. Inlined frames get
+        // IS_JS only from the symbol information, so that symbolicating again
+        // gives the same frames.
+        let inherited_flags = if inline_depth == 0 {
+            frame_flags
+        } else {
+            frame_flags - FrameFlags::IS_JS
+        };
         new_frame_interner
             .index_for_frame(InternalFrame {
                 name: strings.convert_index(frame.function_name),
@@ -474,7 +484,11 @@ fn create_symbolicated_frames_for_frame(
                     function_start_line: frame.function_start_line,
                     function_start_col: frame.function_start_col,
                 },
-                flags: frame_flags,
+                flags: if frame.is_js {
+                    inherited_flags | FrameFlags::IS_JS
+                } else {
+                    inherited_flags
+                },
             })
             .0 as usize
     }))

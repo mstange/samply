@@ -543,7 +543,8 @@ fn symbolicated_profile_with_source_locations() {
     let file = string_table.index_for_string("/home/mstange/mylib.c");
     let outer_name = string_table.index_for_string("outer_function");
     let inner_name = string_table.index_for_string("inlined_function");
-    let other_name = string_table.index_for_string("other_function");
+    let script_file = string_table.index_for_string("https://example.com/script.js");
+    let script_name = string_table.index_for_string("scriptFunction");
     let symbol_info = ProfileSymbolInfo {
         lib_symbols: vec![LibSymbolInfo {
             lib_handle,
@@ -562,6 +563,7 @@ fn symbolicated_profile_with_source_locations() {
                             col: Some(9),
                             function_start_line: Some(40),
                             function_start_col: Some(1),
+                            is_js: false,
                         },
                         AddressFrame {
                             function_name: outer_name,
@@ -570,20 +572,23 @@ fn symbolicated_profile_with_source_locations() {
                             col: Some(5),
                             function_start_line: Some(12),
                             function_start_col: Some(1),
+                            is_js: false,
                         },
                     ],
                 },
+                // A function from a script, e.g. a JIT-compiled JS function.
                 AddressInfo {
-                    symbol_name: other_name,
+                    symbol_name: script_name,
                     symbol_start_address: 0x2300,
                     symbol_size: Some(0x80),
                     frames: vec![AddressFrame {
-                        function_name: other_name,
-                        file: Some(file),
+                        function_name: script_name,
+                        file: Some(script_file),
                         line: Some(200),
                         col: None,
                         function_start_line: Some(195),
                         function_start_col: None,
+                        is_js: true,
                     }],
                 },
             ],
@@ -622,6 +627,15 @@ fn symbolicated_profile_with_source_locations() {
         line_and_column_flags(&func_table["flags"]),
         [HAS_LINE | HAS_COLUMN, HAS_LINE | HAS_COLUMN, HAS_LINE]
     );
+    // The script function's frame had is_js set, so its func is marked as JS.
+    const IS_JS: u64 = 1 << 0;
+    let is_js: Vec<bool> = func_table["flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_u64().unwrap() & IS_JS != 0)
+        .collect();
+    assert_eq!(is_js, [false, false, true]);
 
     insta::assert_json_snapshot!(json);
 }

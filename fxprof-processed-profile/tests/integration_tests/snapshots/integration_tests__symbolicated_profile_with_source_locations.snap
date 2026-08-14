@@ -53,7 +53,7 @@ expression: json
     "sourceCodeIsNotOnSearchfox": true,
     "startTime": 1636162232627,
     "symbolicated": true,
-    "usesOnlyOneStackType": true,
+    "usesOnlyOneStackType": false,
     "version": 24
   },
   "pages": [],
@@ -126,7 +126,7 @@ expression: json
       "flags": [
         60,
         60,
-        28
+        29
       ],
       "length": 3,
       "lineNumber": [
@@ -152,7 +152,7 @@ expression: json
       "source": [
         0,
         0,
-        0
+        1
       ]
     },
     "nativeSymbols": {
@@ -194,22 +194,28 @@ expression: json
     },
     "sources": {
       "content": [
+        null,
         null
       ],
       "filename": [
-        4
+        4,
+        7
       ],
       "id": [
+        null,
         null
       ],
-      "length": 1,
+      "length": 2,
       "sourceMapURL": [
+        null,
         null
       ],
       "startColumn": [
+        1,
         1
       ],
       "startLine": [
+        1,
         1
       ]
     },
@@ -233,7 +239,8 @@ expression: json
       "outer_function",
       "/home/mstange/mylib.c",
       "inlined_function",
-      "other_function"
+      "scriptFunction",
+      "https://example.com/script.js"
     ]
   },
   "threads": [

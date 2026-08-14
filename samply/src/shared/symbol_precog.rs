@@ -88,6 +88,9 @@ struct InternedFrameDebugInfo {
 
     #[serde(default)]
     function_start_col: Option<u32>,
+
+    #[serde(default)]
+    is_script: bool,
 }
 
 #[derive(Clone, Deserialize, Hash, PartialEq, Eq)]
@@ -211,6 +214,7 @@ impl wholesym::samply_symbols::SymbolMapTrait for PrecogLibraySymbolMap {
                                     function_start_column: frame
                                         .function_start_col
                                         .filter(|&v| v != 0),
+                                    is_script: frame.is_script,
                                 })
                                 .collect(),
                         )

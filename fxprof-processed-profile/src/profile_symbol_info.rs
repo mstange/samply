@@ -89,4 +89,10 @@ pub struct AddressFrame {
     pub function_start_line: Option<u32>,
     /// The column number (1-based) at file_path where the function starts. Optional.
     pub function_start_col: Option<u32>,
+    /// Whether this function is a function from a script, for example a JavaScript
+    /// function, rather than a function which was compiled ahead of time.
+    ///
+    /// If set, the created frame gets [`FrameFlags::IS_JS`](crate::FrameFlags::IS_JS),
+    /// i.e. the function is treated as a JS function by the Firefox Profiler UI.
+    pub is_js: bool,
 }

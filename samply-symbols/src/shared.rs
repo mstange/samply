@@ -210,6 +210,11 @@ pub struct FrameDebugInfo {
     pub function_start_line: Option<u32>,
     /// The column number (1-based) where this frame's function starts, if known.
     pub function_start_column: Option<u32>,
+    /// Whether this frame's function is a function from a script, for example a
+    /// JavaScript function, rather than a function which was compiled ahead of time.
+    ///
+    /// The file path of such a frame is usually the URL of the script.
+    pub is_script: bool,
 }
 
 /// A trait which abstracts away the token that identifies a file the driver
