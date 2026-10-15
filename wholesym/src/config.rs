@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use symsrv::{parse_nt_symbol_path, NtSymbolPathEntry};
@@ -10,6 +10,7 @@ use symsrv::{parse_nt_symbol_path, NtSymbolPathEntry};
 #[derive(Debug, Clone, Default)]
 pub struct SymbolManagerConfig {
     pub(crate) redirect_paths: HashMap<PathBuf, PathBuf>,
+    pub(crate) redirect_path_prefixes: Vec<(PathBuf, PathBuf)>,
     pub(crate) respect_nt_symbol_path: bool,
     pub(crate) default_nt_symbol_path: Option<String>,
     pub(crate) breakpad_directories_readonly: Vec<PathBuf>,
@@ -45,6 +46,36 @@ impl SymbolManagerConfig {
         self.redirect_paths
             .insert(redirect_path.into(), dest_path.into());
         self
+    }
+
+    /// Redirect all local file paths which start with `from_prefix` to the same
+    /// relative path under `to_prefix`.
+    ///
+    /// This is useful when debug files refer to other files with absolute paths that
+    /// were valid on a different machine, for example the object files referenced by
+    /// a mach-O binary's debug map. Prefixes are matched by whole path components.
+    pub fn redirect_path_prefix(
+        mut self,
+        from_prefix: impl Into<PathBuf>,
+        to_prefix: impl Into<PathBuf>,
+    ) -> Self {
+        self.redirect_path_prefixes
+            .push((from_prefix.into(), to_prefix.into()));
+        self
+    }
+
+    /// Apply the redirects from [`SymbolManagerConfig::redirect_path_for_testing`] and
+    /// [`SymbolManagerConfig::redirect_path_prefix`] to `path`.
+    pub(crate) fn redirected_path(&self, path: &Path) -> PathBuf {
+        if let Some(dest) = self.redirect_paths.get(path) {
+            return dest.clone();
+        }
+        for (from_prefix, to_prefix) in &self.redirect_path_prefixes {
+            if let Ok(rest) = path.strip_prefix(from_prefix) {
+                return to_prefix.join(rest);
+            }
+        }
+        path.to_owned()
     }
 
     /// Whether to import Windows symbol path configuration from the
@@ -220,5 +251,29 @@ impl SymbolManagerConfig {
     pub fn user_agent(mut self, user_agent: impl Into<String>) -> Self {
         self.user_agent = Some(user_agent.into());
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redirected_paths() {
+        let config = SymbolManagerConfig::new()
+            .redirect_path_for_testing("/a/exact.o", "/b/other.o")
+            .redirect_path_prefix("/build/obj", "/home/user/obj");
+        let redirected = |path: &str| config.redirected_path(Path::new(path));
+        assert_eq!(redirected("/a/exact.o"), Path::new("/b/other.o"));
+        assert_eq!(
+            redirected("/build/obj/dir/file.o"),
+            Path::new("/home/user/obj/dir/file.o")
+        );
+        // Prefixes only match whole path components.
+        assert_eq!(
+            redirected("/build/objdir/file.o"),
+            Path::new("/build/objdir/file.o")
+        );
+        assert_eq!(redirected("/other/file.o"), Path::new("/other/file.o"));
     }
 }

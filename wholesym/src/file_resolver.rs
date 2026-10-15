@@ -373,11 +373,11 @@ impl FileResolver {
     ) -> FileLoadResult<WholesymFileContents> {
         let file_path = match location {
             WholesymFileLocation::LocalFile(path) => {
-                let path = self.config.redirect_paths.get(&path).unwrap_or(&path);
-                if !self.check_file_exists(path).await {
+                let path = self.config.redirected_path(&path);
+                if !self.check_file_exists(&path).await {
                     return Err(format!("File not found: {path:?}").into());
                 }
-                path.to_owned()
+                path
             }
             WholesymFileLocation::LocalSymsrvFile(filename, hash) => {
                 self.symsrv_downloader
