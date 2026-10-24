@@ -90,7 +90,7 @@ impl<F: FileContents> ExternalFileOuter<F> {
                 }
                 ExternalFileMemberContexts::Archive {
                     member_ranges,
-                    contexts: Mutex::new(HashMap::new()),
+                    contexts: Mutex::new(Vec::new()),
                 }
             }
             FileKind::MachOFat32 | FileKind::MachOFat64 => {
@@ -107,12 +107,20 @@ impl<F: FileContents> ExternalFileOuter<F> {
     }
 }
 
+/// The maximum number of archive member contexts which are kept in memory.
+///
+/// Lookups usually come in address order, and the linker places the functions
+/// of each archive member next to each other, so a few members are enough.
+const MAX_CACHED_ARCHIVE_MEMBERS: usize = 4;
+
 enum ExternalFileMemberContexts<'a> {
     SingleObject(ExternalFileMemberContext<'a>),
-    /// member file_path -> context
     Archive {
+        /// member name -> file range
         member_ranges: HashMap<Vec<u8>, (u64, u64)>,
-        contexts: Mutex<HashMap<String, ExternalFileMemberContext<'a>>>,
+        /// (member name, context), the most recently used member last.
+        /// Holds at most `MAX_CACHED_ARCHIVE_MEMBERS` entries.
+        contexts: Mutex<Vec<(String, ExternalFileMemberContext<'a>)>>,
     },
 }
 
@@ -130,6 +138,36 @@ trait ExternalFileInnerTrait {
 struct ExternalFileInner<'a, T: FileContents> {
     external_file: &'a ExternalFileOuter<T>,
     member_contexts: ExternalFileMemberContexts<'a>,
+}
+
+impl<'a, F: FileContents> ExternalFileInner<'a, F> {
+    /// Get the context for the archive member `name_in_archive`, creating it if
+    /// needed. Evicts the least recently used member if the cache is full.
+    fn archive_member_context<'c>(
+        &self,
+        contexts: &'c mut Vec<(String, ExternalFileMemberContext<'a>)>,
+        member_ranges: &HashMap<Vec<u8>, (u64, u64)>,
+        name_in_archive: &str,
+    ) -> Option<&'c ExternalFileMemberContext<'a>> {
+        match contexts
+            .iter()
+            .position(|(name, _)| name == name_in_archive)
+        {
+            Some(index) => {
+                let entry = contexts.remove(index);
+                contexts.push(entry);
+            }
+            None => {
+                let range = *member_ranges.get(name_in_archive.as_bytes())?;
+                let member_context = self.external_file.make_member_context(range).ok()?;
+                if contexts.len() >= MAX_CACHED_ARCHIVE_MEMBERS {
+                    contexts.remove(0);
+                }
+                contexts.push((name_in_archive.to_owned(), member_context));
+            }
+        }
+        contexts.last().map(|(_, context)| context)
+    }
 }
 
 impl<F: FileContents> ExternalFileInnerTrait for ExternalFileInner<'_, F> {
@@ -157,24 +195,10 @@ impl<F: FileContents> ExternalFileInnerTrait for ExternalFileInner<'_, F> {
                     offset_from_symbol,
                 },
             ) => {
-                let mut member_contexts = contexts.lock().unwrap();
-                match member_contexts.get(name_in_archive) {
-                    Some(member_context) => {
-                        member_context.lookup(symbol_name, *offset_from_symbol, string_interner)
-                    }
-                    None => {
-                        let range = *member_ranges.get(name_in_archive.as_bytes())?;
-                        // .ok_or_else(|| Error::FileNotInArchive(name_in_archive.to_owned()))?;
-                        let member_context = self.external_file.make_member_context(range).ok()?;
-                        let res = member_context.lookup(
-                            symbol_name,
-                            *offset_from_symbol,
-                            string_interner,
-                        );
-                        member_contexts.insert(name_in_archive.to_string(), member_context);
-                        res
-                    }
-                }
+                let mut contexts = contexts.lock().unwrap();
+                let member_context =
+                    self.archive_member_context(&mut contexts, member_ranges, name_in_archive)?;
+                member_context.lookup(symbol_name, *offset_from_symbol, string_interner)
             }
             (
                 ExternalFileMemberContexts::SingleObject(_),
