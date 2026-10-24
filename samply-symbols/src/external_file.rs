@@ -8,6 +8,9 @@ use yoke_derive::Yokeable;
 
 use crate::dwarf::{get_frames, Addr2lineContextData};
 use crate::error::Error;
+use crate::function_info::{
+    function_info_from_details, function_info_from_line_rows, line_rows_in_range, FunctionInfo,
+};
 use crate::sans_io::{LoadStep, NeedsFiles};
 use crate::shared::{
     ExternalFileAddressInFileRef, FileContents, FileContentsWrapper, FileLoadError, FileLocation,
@@ -94,6 +97,9 @@ impl<F: FileContents> ExternalFileOuter<F> {
                 }
             }
             FileKind::MachOFat32 | FileKind::MachOFat64 => {
+                // TODO: Support universal object files, by picking the slice that
+                // matches the architecture of the referencing binary. Builds which
+                // compile multiple architectures into one .o are rare.
                 return Err(Error::UnexpectedExternalFileFileKind(file_kind));
             }
             _ => {
@@ -133,6 +139,14 @@ trait ExternalFileInnerTrait {
         external_file_address: &ExternalFileAddressInFileRef,
         string_interner: &mut SymbolMapStringInterner,
     ) -> Option<Vec<FrameDebugInfo>>;
+
+    fn lookup_function_info(
+        &self,
+        external_file_address: &ExternalFileAddressInFileRef,
+        start_address: u32,
+        size: u32,
+        string_interner: &mut SymbolMapStringInterner,
+    ) -> Option<FunctionInfo>;
 }
 
 struct ExternalFileInner<'a, T: FileContents> {
@@ -141,6 +155,49 @@ struct ExternalFileInner<'a, T: FileContents> {
 }
 
 impl<'a, F: FileContents> ExternalFileInner<'a, F> {
+    /// Call `f` with the member context, the symbol name and the offset from the
+    /// symbol for `external_file_address`.
+    fn with_member_context<T>(
+        &self,
+        external_file_address: &ExternalFileAddressInFileRef,
+        f: impl FnOnce(&ExternalFileMemberContext<'a>, &[u8], u32) -> Option<T>,
+    ) -> Option<T> {
+        match (&self.member_contexts, external_file_address) {
+            (
+                ExternalFileMemberContexts::SingleObject(context),
+                ExternalFileAddressInFileRef::MachoOsoObject {
+                    symbol_name,
+                    offset_from_symbol,
+                },
+            ) => f(context, symbol_name, *offset_from_symbol),
+            (
+                ExternalFileMemberContexts::Archive {
+                    member_ranges,
+                    contexts,
+                },
+                ExternalFileAddressInFileRef::MachoOsoArchive {
+                    name_in_archive,
+                    symbol_name,
+                    offset_from_symbol,
+                },
+            ) => {
+                let mut contexts = contexts.lock().unwrap();
+                let context =
+                    self.archive_member_context(&mut contexts, member_ranges, name_in_archive)?;
+                f(context, symbol_name, *offset_from_symbol)
+            }
+            (
+                ExternalFileMemberContexts::SingleObject(_),
+                ExternalFileAddressInFileRef::MachoOsoArchive { .. },
+            )
+            | (
+                ExternalFileMemberContexts::Archive { .. },
+                ExternalFileAddressInFileRef::MachoOsoObject { .. },
+            )
+            | (_, ExternalFileAddressInFileRef::ElfDwo { .. }) => None,
+        }
+    }
+
     /// Get the context for the archive member `name_in_archive`, creating it if
     /// needed. Evicts the least recently used member if the cache is full.
     fn archive_member_context<'c>(
@@ -176,40 +233,24 @@ impl<F: FileContents> ExternalFileInnerTrait for ExternalFileInner<'_, F> {
         external_file_address: &ExternalFileAddressInFileRef,
         string_interner: &mut SymbolMapStringInterner,
     ) -> Option<Vec<FrameDebugInfo>> {
-        match (&self.member_contexts, external_file_address) {
-            (
-                ExternalFileMemberContexts::SingleObject(context),
-                ExternalFileAddressInFileRef::MachoOsoObject {
-                    symbol_name,
-                    offset_from_symbol,
-                },
-            ) => context.lookup(symbol_name, *offset_from_symbol, string_interner),
-            (
-                ExternalFileMemberContexts::Archive {
-                    member_ranges,
-                    contexts,
-                },
-                ExternalFileAddressInFileRef::MachoOsoArchive {
-                    name_in_archive,
-                    symbol_name,
-                    offset_from_symbol,
-                },
-            ) => {
-                let mut contexts = contexts.lock().unwrap();
-                let member_context =
-                    self.archive_member_context(&mut contexts, member_ranges, name_in_archive)?;
-                member_context.lookup(symbol_name, *offset_from_symbol, string_interner)
-            }
-            (
-                ExternalFileMemberContexts::SingleObject(_),
-                ExternalFileAddressInFileRef::MachoOsoArchive { .. },
-            )
-            | (
-                ExternalFileMemberContexts::Archive { .. },
-                ExternalFileAddressInFileRef::MachoOsoObject { .. },
-            )
-            | (_, ExternalFileAddressInFileRef::ElfDwo { .. }) => None,
-        }
+        self.with_member_context(
+            external_file_address,
+            |context, symbol_name, offset_from_symbol| {
+                context.lookup(symbol_name, offset_from_symbol, string_interner)
+            },
+        )
+    }
+
+    fn lookup_function_info(
+        &self,
+        external_file_address: &ExternalFileAddressInFileRef,
+        start_address: u32,
+        size: u32,
+        string_interner: &mut SymbolMapStringInterner,
+    ) -> Option<FunctionInfo> {
+        self.with_member_context(external_file_address, |context, symbol_name, _offset| {
+            context.lookup_function_info(symbol_name, start_address, size, string_interner)
+        })
     }
 }
 
@@ -219,6 +260,64 @@ struct ExternalFileMemberContext<'a> {
 }
 
 impl ExternalFileMemberContext<'_> {
+    /// The source info of the function which starts at the symbol `symbol_name` and
+    /// is `size` bytes long according to the debug map. `start_address` is the
+    /// function's relative address in the referencing binary.
+    ///
+    /// The size is clamped to the end of the DWARF range which contains the
+    /// function start, because debug map sizes include the alignment padding after
+    /// the function. If there is no function entry for the symbol but the line
+    /// table covers it, the source info is built from the line table, with the
+    /// symbol name as the function name.
+    pub fn lookup_function_info(
+        &self,
+        symbol_name: &[u8],
+        start_address: u32,
+        size: u32,
+        string_interner: &mut SymbolMapStringInterner,
+    ) -> Option<FunctionInfo> {
+        let symbol_address = *self
+            .symbol_addresses
+            .get(symbol_name)
+            .or_else(|| self.lookup_with_llvm_suffix_fallback(symbol_name))?;
+        let context = self.context.as_ref()?;
+        let mut end = symbol_address + u64::from(size);
+        match context
+            .find_function_details(symbol_address)
+            .skip_all_loads()
+        {
+            Ok(Some(details)) => {
+                if let Some(range) = details
+                    .ranges
+                    .iter()
+                    .find(|range| range.begin <= symbol_address && symbol_address < range.end)
+                {
+                    end = end.min(range.end);
+                }
+                function_info_from_details(
+                    &details,
+                    symbol_address,
+                    end,
+                    start_address,
+                    string_interner,
+                )
+            }
+            _ => {
+                // There's no function entry for this symbol, e.g. because it was
+                // written in assembly. Use the line table, if it covers the function.
+                let rows = line_rows_in_range(context, symbol_address, end);
+                function_info_from_line_rows(
+                    &String::from_utf8_lossy(symbol_name),
+                    &rows,
+                    symbol_address,
+                    end,
+                    start_address,
+                    string_interner,
+                )
+            }
+        }
+    }
+
     pub fn lookup(
         &self,
         symbol_name: &[u8],
@@ -272,6 +371,24 @@ impl<F: FileContents + 'static> ExternalFileSymbolMap<F> {
     /// path.
     pub fn file_path(&self) -> &str {
         self.0.backing_cart().file_path()
+    }
+
+    /// Look up the source info of the function at `external_file_address`, which
+    /// is `size` bytes long according to the debug map and starts at the relative
+    /// address `start_address` in the referencing binary.
+    pub(crate) fn lookup_function_info(
+        &self,
+        external_file_address: &ExternalFileAddressInFileRef,
+        start_address: u32,
+        size: u32,
+        string_interner: &mut SymbolMapStringInterner,
+    ) -> Option<FunctionInfo> {
+        self.0.get().0.lookup_function_info(
+            external_file_address,
+            start_address,
+            size,
+            string_interner,
+        )
     }
 
     /// Look up the debug info for the given [`ExternalFileAddressInFileRef`].

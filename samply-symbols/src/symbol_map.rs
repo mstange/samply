@@ -6,6 +6,7 @@ use object::FileKind;
 
 use crate::elf::ElfLoad;
 use crate::error::Error;
+use crate::function_info::{FunctionInfo, FunctionInfoLookupResult};
 use crate::macho::{self, DyldCacheLoad};
 use crate::sans_io::{LoadStep, NeedsFiles, SymbolMapLoadStep};
 use crate::shared::{
@@ -46,6 +47,22 @@ pub trait SymbolMapTrait {
     fn embedded_source_file(&self, _path: &str) -> Option<String> {
         None
     }
+
+    /// Look up the full source info of the function which contains `address`.
+    ///
+    /// Like [`SymbolMapTrait::lookup_sync`], this consults an already cached
+    /// external file, and only returns [`FunctionInfoLookupResult::External`] if
+    /// the caller needs to supply new file contents with a follow-up call to
+    /// `try_lookup_external_function_info`.
+    ///
+    /// Returns `None` if there is no source info for `address`. The default
+    /// implementation always returns `None`.
+    fn lookup_function_info_sync(
+        &self,
+        _address: LookupAddress,
+    ) -> Option<FunctionInfoLookupResult> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -68,6 +85,16 @@ pub trait SymbolMapTraitWithExternalFileSupport<FC>: SymbolMapTrait {
         external: &ExternalFileAddressRef,
         file_contents: Option<FC>,
     ) -> Option<FramesLookupResult>;
+
+    /// Continue a function info lookup for `address` with the contents of the file
+    /// requested by `external`. `file_contents` is `None` if the file couldn't be
+    /// loaded.
+    fn try_lookup_external_function_info(
+        &self,
+        address: LookupAddress,
+        external: &ExternalFileAddressRef,
+        file_contents: Option<FC>,
+    ) -> Option<FunctionInfoLookupResult>;
 }
 
 pub trait GetInnerSymbolMap {
@@ -179,6 +206,15 @@ impl<FT: FileTypes> SymbolMap<FT> {
         self.inner().lookup_sync(address)
     }
 
+    /// See [`SymbolMapTrait::lookup_function_info_sync`]. Use [`FunctionInfoQuery`]
+    /// to also load external files.
+    pub fn lookup_function_info_sync(
+        &self,
+        address: LookupAddress,
+    ) -> Option<FunctionInfoLookupResult> {
+        self.inner().lookup_function_info_sync(address)
+    }
+
     pub fn resolve_function_name(&self, handle: FunctionNameHandle) -> Cow<'_, str> {
         self.inner().resolve_function_name(handle)
     }
@@ -216,6 +252,13 @@ impl<FT: FileTypes> SymbolMapTrait for SymbolMap<FT> {
 
     fn lookup_sync(&self, address: LookupAddress) -> Option<SyncAddressInfo> {
         self.lookup_sync(address)
+    }
+
+    fn lookup_function_info_sync(
+        &self,
+        address: LookupAddress,
+    ) -> Option<FunctionInfoLookupResult> {
+        self.lookup_function_info_sync(address)
     }
 
     fn resolve_function_name(&self, handle: FunctionNameHandle) -> Cow<'_, str> {
@@ -434,6 +477,105 @@ fn finalize_lookup(kind: LookupKind, frames: Option<Vec<FrameDebugInfo>>) -> Loo
     match kind {
         LookupKind::Address(symbol) => LookupOutput::Address(Some(AddressInfo { symbol, frames })),
         LookupKind::External => LookupOutput::External(frames),
+    }
+}
+
+/// State machine which looks up the full source info of the function containing
+/// an address, fetching external files as needed, without performing any I/O
+/// itself.
+///
+/// This follows [`FunctionInfoLookupResult::External`] references the same way
+/// [`LookupQuery`] follows [`FramesLookupResult::External`] references.
+pub struct FunctionInfoQuery<'a, FT: FileTypes> {
+    inner: Option<&'a (dyn SymbolMapTraitWithExternalFileSupport<FT::F> + Send + Sync + 'a)>,
+    debug_file_location: &'a FT::FL,
+    address: LookupAddress,
+    state: FunctionInfoQueryState<FT>,
+}
+
+enum FunctionInfoQueryState<FT: FileTypes> {
+    NeedFile {
+        external: ExternalFileAddressRef,
+        location: FT::FL,
+    },
+    Done(Option<FunctionInfo>),
+    Poisoned,
+}
+
+impl<'a, FT: FileTypes> FunctionInfoQuery<'a, FT> {
+    pub fn new(symbol_map: &'a SymbolMap<FT>, address: LookupAddress) -> Self {
+        let mut q = Self {
+            inner: symbol_map.external_lookup_inner(),
+            debug_file_location: symbol_map.debug_file_location(),
+            address,
+            state: FunctionInfoQueryState::Poisoned,
+        };
+        q.process(symbol_map.lookup_function_info_sync(address));
+        q
+    }
+
+    pub fn finish(self) -> Option<FunctionInfo> {
+        match self.state {
+            FunctionInfoQueryState::Done(info) => info,
+            _ => panic!("FunctionInfoQuery::finish called before reaching Done"),
+        }
+    }
+
+    /// Advance to the next state for `result`. External files without a location
+    /// are resolved immediately, without file contents.
+    fn process(&mut self, mut result: Option<FunctionInfoLookupResult>) {
+        loop {
+            let external = match (result, self.inner) {
+                (Some(FunctionInfoLookupResult::Available(info)), _) => {
+                    self.state = FunctionInfoQueryState::Done(Some(info));
+                    return;
+                }
+                (None, _) | (Some(FunctionInfoLookupResult::External(_)), None) => {
+                    self.state = FunctionInfoQueryState::Done(None);
+                    return;
+                }
+                (Some(FunctionInfoLookupResult::External(external)), Some(_)) => external,
+            };
+            let location = match &external.file_ref {
+                ExternalFileRef::MachoExternalObject { file_path } => self
+                    .debug_file_location
+                    .location_for_external_object_file(file_path),
+                ExternalFileRef::ElfExternalDwo { comp_dir, path } => {
+                    self.debug_file_location.location_for_dwo(comp_dir, path)
+                }
+            };
+            if let Some(location) = location {
+                self.state = FunctionInfoQueryState::NeedFile { external, location };
+                return;
+            }
+            let inner = self.inner.unwrap();
+            result = inner.try_lookup_external_function_info(self.address, &external, None);
+        }
+    }
+}
+
+impl<FT: FileTypes> NeedsFiles<FT> for FunctionInfoQuery<'_, FT> {
+    fn poll(&self) -> LoadStep<'_, FT::FL> {
+        match &self.state {
+            FunctionInfoQueryState::NeedFile { location, .. } => LoadStep::NeedFile {
+                location,
+                required: false,
+            },
+            FunctionInfoQueryState::Done(_) => LoadStep::Done,
+            FunctionInfoQueryState::Poisoned => unreachable!("invalid FunctionInfoQuery state"),
+        }
+    }
+
+    fn provide(&mut self, result: Result<FT::F, FileLoadError>) {
+        let external = match std::mem::replace(&mut self.state, FunctionInfoQueryState::Poisoned) {
+            FunctionInfoQueryState::NeedFile { external, .. } => external,
+            _ => panic!("FunctionInfoQuery::provide called when not awaiting a file"),
+        };
+        let inner = self
+            .inner
+            .expect("FunctionInfoQuery::provide requires inner symbol map");
+        let result = inner.try_lookup_external_function_info(self.address, &external, result.ok());
+        self.process(result);
     }
 }
 

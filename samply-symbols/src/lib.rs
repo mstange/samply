@@ -81,6 +81,7 @@ mod dwarf;
 mod elf;
 mod error;
 mod external_file;
+mod function_info;
 mod generation;
 mod jitdump;
 mod macho;
@@ -104,6 +105,7 @@ pub use crate::demangle::demangle_any;
 pub use crate::elf::ElfLoad;
 pub use crate::error::Error;
 pub use crate::external_file::{ExternalFileSymbolMap, LoadExternalFile};
+pub use crate::function_info::{CodeRange, FunctionInfo, FunctionInfoLookupResult, SourcePosition};
 pub use crate::generation::SymbolMapGeneration;
 pub use crate::jitdump::debug_id_and_code_id_for_jitdump;
 pub use crate::macho::{DyldCacheLoad, FatArchiveMember};
@@ -120,6 +122,7 @@ pub use crate::source_file_path::{
     LoadSourceFile, SourceFilePath, SourceFilePathHandle, SourceFilePathIndex,
 };
 pub use crate::symbol_map::{
-    AccessPatternHint, LoadSymbolMap, LookupOutput, LookupQuery, SymbolMap, SymbolMapTrait,
+    AccessPatternHint, FunctionInfoQuery, LoadSymbolMap, LookupOutput, LookupQuery, SymbolMap,
+    SymbolMapTrait,
 };
 pub use crate::symbol_map_string_interner::SymbolMapStringInterner;

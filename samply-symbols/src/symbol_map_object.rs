@@ -14,6 +14,10 @@ use yoke::Yoke;
 use yoke_derive::Yokeable;
 
 use crate::dwarf::convert_frames;
+use crate::function_info::{
+    function_info_from_details, function_info_from_line_rows, line_rows_in_range,
+    FunctionInfoLookupResult,
+};
 use crate::generation::SymbolMapGeneration;
 use crate::shared::{
     ExternalFileAddressInFileRef, ExternalFileAddressRef, ExternalFileRef, FramesLookupResult,
@@ -543,6 +547,37 @@ impl std::fmt::Debug for SvmaFileRange {
     }
 }
 
+/// Computes the size of a function from a debug map entry, or returns `None` if
+/// the entry is not for a function.
+///
+/// Debug map entries without a size are either N_STSYM entries for static data, or
+/// N_FUN entries for which ld64 recorded size 0. The latter happens in practice,
+/// for example for functions whose closing N_FUN stab doesn't follow in address
+/// order, and for functions that were deduplicated. For these we use the extent of
+/// the symbol which starts at the same address. `symbol` is the `(start, end)` of
+/// the symbol containing `start_address`, if any.
+///
+/// Also returns `None` if `lookup_address`, the address we're looking up, is
+/// outside the function. `ObjectMap::get` treats a size-0 entry as reaching up
+/// to the next entry, but the function may end before that.
+fn debug_map_function_size(
+    start_address: u32,
+    size: u32,
+    symbol: Option<(u32, u32)>,
+    lookup_address: u32,
+) -> Option<u32> {
+    let size = if size != 0 {
+        size
+    } else {
+        match symbol {
+            Some((start, end)) if start == start_address => end - start,
+            _ => return None,
+        }
+    };
+    let offset = lookup_address.checked_sub(start_address)?;
+    (offset < size).then_some(size)
+}
+
 pub struct ObjectSymbolMapInner<'a, Symbol, FC: FileContents + 'static, DDM> {
     list: SymbolList<'a, Symbol>,
     debug_id: DebugId,
@@ -646,6 +681,169 @@ where
     FC: FileContents + 'static,
     DDM: DwoDwarfMaker<FC>,
 {
+    fn svma_and_relative_address(&self, address: LookupAddress) -> Option<(u64, u32)> {
+        let svma = match address {
+            LookupAddress::Relative(relative_address) => self
+                .image_base_address
+                .checked_add(u64::from(relative_address))?,
+            LookupAddress::Svma(svma) => svma,
+            LookupAddress::FileOffset(offset) => {
+                self.svma_file_ranges.file_offset_to_svma(offset)?
+            }
+        };
+        let relative_address = u32::try_from(svma.checked_sub(self.image_base_address)?).ok()?;
+        Some((svma, relative_address))
+    }
+
+    /// Look up the function info for `svma` in this file's DWARF, including split
+    /// DWARF from the DWP or from DWO files.
+    ///
+    /// Returns `External` if a DWO file is needed. If `request` provides file
+    /// contents, they are used for the DWO that `external` refers to. Returns `None`
+    /// if no function contains `svma`.
+    fn function_info_from_own_dwarf(
+        &self,
+        svma: u64,
+        external: Option<&ExternalFileAddressRef>,
+        mut request: ExternalLookupRequest<FC>,
+    ) -> Option<FunctionInfoLookupResult> {
+        use addr2line::LookupContinuation;
+        let context = self.context.as_ref()?.lock().unwrap();
+        let mut lookup_result = context.find_function_details(svma);
+        // We use a loop here so that we can retry the lookup with a "continue"
+        // after we've fed the DWP or DWO data into the addr2line context.
+        loop {
+            break match lookup_result {
+                LookupResult::Load { load, continuation } => {
+                    if let Some(dwp) = self.dwp_package.as_ref() {
+                        if let Ok(maybe_cu) = dwp.find_cu(load.dwo_id, &load.parent) {
+                            lookup_result = continuation.resume(maybe_cu.map(Arc::new));
+                            continue;
+                        }
+                    }
+                    let file_contents = match request {
+                        ExternalLookupRequest::UseThisMaybeAndReplyOrTellMeWhatElseYouNeed(
+                            file_contents,
+                        ) if external.is_some_and(|e| e.matches_split_dwarf_load(&load)) => {
+                            file_contents
+                        }
+                        _ => {
+                            return Some(FunctionInfoLookupResult::External(
+                                ExternalFileAddressRef::with_split_dwarf_load(&load, svma),
+                            ));
+                        }
+                    };
+                    let maybe_dwarf = file_contents
+                        .and_then(|file_contents| {
+                            self.dwo_dwarf_maker
+                                .add_dwo_and_make_dwarf(file_contents)
+                                .ok()
+                                .flatten()
+                        })
+                        .map(|mut dwo_dwarf| {
+                            dwo_dwarf.make_dwo(&load.parent);
+                            Arc::new(dwo_dwarf)
+                        });
+                    request = ExternalLookupRequest::ReplyIfYouHaveOrTellMeWhatYouNeed;
+                    lookup_result = continuation.resume(maybe_dwarf);
+                    continue;
+                }
+                LookupResult::Output(Ok(Some(details))) => {
+                    let base = self.image_base_address;
+                    let range = details
+                        .ranges
+                        .iter()
+                        .find(|range| range.begin <= svma && svma < range.end)?;
+                    let start_address = u32::try_from(range.begin.checked_sub(base)?).ok()?;
+                    let mut string_interner = self.string_interner.lock().unwrap();
+                    function_info_from_details(
+                        &details,
+                        range.begin,
+                        range.end,
+                        start_address,
+                        &mut string_interner,
+                    )
+                    .map(FunctionInfoLookupResult::Available)
+                }
+                LookupResult::Output(Ok(None) | Err(_)) => None,
+            };
+        }
+    }
+
+    /// Look up the function info for `svma` in the external object file which
+    /// the debug map refers to with `external`.
+    fn function_info_from_object_map(
+        &self,
+        svma: u64,
+        external: &ExternalFileAddressRef,
+        request: ExternalLookupRequest<FC>,
+    ) -> Option<FunctionInfoLookupResult> {
+        let ExternalFileRef::MachoExternalObject { file_path } = &external.file_ref else {
+            return None;
+        };
+        let entry = self.object_map.get(svma)?;
+        let start_address = relative_address_u32(entry.address(), self.image_base_address)?;
+        let symbol = self.list.lookup_relative_address(start_address);
+        let size = debug_map_function_size(
+            start_address,
+            u32::try_from(entry.size()).ok()?,
+            symbol.map(|(start, end, _name)| (start, end)),
+            relative_address_u32(svma, self.image_base_address)?,
+        )?;
+
+        let mut string_interner = self.string_interner.lock().unwrap();
+        let mut cached_external_file = self.cached_external_file.lock().unwrap();
+        match &*cached_external_file {
+            Some(external_file) if external_file.file_path() == file_path => {}
+            _ => {
+                let file_contents = match request {
+                    ExternalLookupRequest::ReplyIfYouHaveOrTellMeWhatYouNeed => {
+                        return Some(FunctionInfoLookupResult::External(external.clone()));
+                    }
+                    ExternalLookupRequest::UseThisMaybeAndReplyOrTellMeWhatElseYouNeed(
+                        file_contents,
+                    ) => file_contents?,
+                };
+                *cached_external_file =
+                    Some(ExternalFileSymbolMap::new(file_path, file_contents).ok()?);
+            }
+        }
+        let external_file = cached_external_file.as_ref()?;
+        external_file
+            .lookup_function_info(
+                &external.address_in_file,
+                start_address,
+                size,
+                &mut string_interner,
+            )
+            .map(FunctionInfoLookupResult::Available)
+    }
+
+    /// Build function info from the line table of this file for the symbol which
+    /// contains `relative_address`. This is for functions which have line
+    /// information but no function entry in the debug info, such as functions
+    /// written in assembly.
+    fn function_info_from_own_line_rows(
+        &self,
+        relative_address: u32,
+    ) -> Option<FunctionInfoLookupResult> {
+        let context = self.context.as_ref()?.lock().unwrap();
+        let (start, end, name) = self.list.lookup_relative_address(relative_address)?;
+        let base = self.image_base_address;
+        let (svma_start, svma_end) = (base + u64::from(start), base + u64::from(end));
+        let rows = line_rows_in_range(&context, svma_start, svma_end);
+        let mut string_interner = self.string_interner.lock().unwrap();
+        function_info_from_line_rows(
+            &name,
+            &rows,
+            svma_start,
+            svma_end,
+            start,
+            &mut string_interner,
+        )
+        .map(FunctionInfoLookupResult::Available)
+    }
+
     /// The demangled name of the symbol containing `svma`, for use with
     /// [`prefer_symbol_name_for_outer_frame`].
     fn demangled_symbol_name_for_svma(&self, svma: u64) -> Option<String> {
@@ -655,6 +853,13 @@ where
     }
 
     fn frames_lookup_for_object_map_references(&self, svma: u64) -> Option<FramesLookupResult> {
+        self.object_map_reference(svma)
+            .map(FramesLookupResult::External)
+    }
+
+    /// The reference to the external object file which contains the debug info for
+    /// `svma`, according to the debug map.
+    fn object_map_reference(&self, svma: u64) -> Option<ExternalFileAddressRef> {
         let entry = self.object_map.get(svma)?;
         let object_map_file = entry.object(&self.object_map);
         let file_path = std::str::from_utf8(object_map_file.path()).ok()?;
@@ -679,12 +884,12 @@ where
                 }
             }
         };
-        Some(FramesLookupResult::External(ExternalFileAddressRef {
+        Some(ExternalFileAddressRef {
             file_ref: ExternalFileRef::MachoExternalObject {
                 file_path: file_path.to_owned(),
             },
             address_in_file,
-        }))
+        })
     }
 
     fn try_lookup_external_impl(
@@ -828,24 +1033,7 @@ where
     }
 
     fn lookup_sync(&self, address: LookupAddress) -> Option<SyncAddressInfo> {
-        let (svma, relative_address) = match address {
-            LookupAddress::Relative(relative_address) => (
-                self.image_base_address
-                    .checked_add(u64::from(relative_address))?,
-                relative_address,
-            ),
-            LookupAddress::Svma(svma) => (
-                svma,
-                u32::try_from(svma.checked_sub(self.image_base_address)?).ok()?,
-            ),
-            LookupAddress::FileOffset(offset) => {
-                let svma = self.svma_file_ranges.file_offset_to_svma(offset)?;
-                (
-                    svma,
-                    u32::try_from(svma.checked_sub(self.image_base_address)?).ok()?,
-                )
-            }
-        };
+        let (svma, relative_address) = self.svma_and_relative_address(address)?;
         let (start_addr, end_addr, name) = self.list.lookup_relative_address(relative_address)?;
         let function_size = end_addr - start_addr;
         let name = demangle::demangle_any(&name);
@@ -911,6 +1099,28 @@ where
             );
         }
         Some(SyncAddressInfo { symbol, frames })
+    }
+
+    fn lookup_function_info_sync(
+        &self,
+        address: LookupAddress,
+    ) -> Option<FunctionInfoLookupResult> {
+        let (svma, relative_address) = self.svma_and_relative_address(address)?;
+        if let Some(result) = self.function_info_from_own_dwarf(
+            svma,
+            None,
+            ExternalLookupRequest::ReplyIfYouHaveOrTellMeWhatYouNeed,
+        ) {
+            return Some(result);
+        }
+        if let Some(external) = self.object_map_reference(svma) {
+            return self.function_info_from_object_map(
+                svma,
+                &external,
+                ExternalLookupRequest::ReplyIfYouHaveOrTellMeWhatYouNeed,
+            );
+        }
+        self.function_info_from_own_line_rows(relative_address)
     }
 
     fn resolve_function_name(&self, handle: FunctionNameHandle) -> Cow<'_, str> {
@@ -1090,6 +1300,25 @@ where
             ExternalLookupRequest::UseThisMaybeAndReplyOrTellMeWhatElseYouNeed(file_contents),
         )
     }
+
+    fn try_lookup_external_function_info(
+        &self,
+        address: LookupAddress,
+        external: &ExternalFileAddressRef,
+        file_contents: Option<FC>,
+    ) -> Option<FunctionInfoLookupResult> {
+        let (svma, relative_address) = self.svma_and_relative_address(address)?;
+        let request =
+            ExternalLookupRequest::UseThisMaybeAndReplyOrTellMeWhatElseYouNeed(file_contents);
+        match &external.file_ref {
+            ExternalFileRef::MachoExternalObject { .. } => {
+                self.function_info_from_object_map(svma, external, request)
+            }
+            ExternalFileRef::ElfExternalDwo { .. } => self
+                .function_info_from_own_dwarf(svma, Some(external), request)
+                .or_else(|| self.function_info_from_own_line_rows(relative_address)),
+        }
+    }
 }
 
 impl ExternalFileAddressRef {
@@ -1120,7 +1349,35 @@ impl ExternalFileAddressRef {
 
 #[cfg(test)]
 mod tests {
-    use super::is_more_qualified_spelling;
+    use super::{debug_map_function_size, is_more_qualified_spelling};
+
+    #[test]
+    fn debug_map_function_sizes() {
+        // A regular N_FUN entry with a size.
+        assert_eq!(
+            debug_map_function_size(0x100, 0x20, Some((0x100, 0x140)), 0x110),
+            Some(0x20)
+        );
+        // An N_FUN entry with size 0 for a function symbol: use the symbol extent.
+        assert_eq!(
+            debug_map_function_size(0x100, 0, Some((0x100, 0x140)), 0x130),
+            Some(0x40)
+        );
+        // An address after the end of that function, in the gap before the next
+        // debug map entry, is not in the function.
+        assert_eq!(
+            debug_map_function_size(0x100, 0, Some((0x100, 0x140)), 0x150),
+            None
+        );
+        // A size-0 entry in the middle of a function symbol is not a function start,
+        // e.g. an N_STSYM entry for data in a code section.
+        assert_eq!(
+            debug_map_function_size(0x120, 0, Some((0x100, 0x140)), 0x120),
+            None
+        );
+        // A size-0 entry outside any function symbol, e.g. N_STSYM for static data.
+        assert_eq!(debug_map_function_size(0x2000, 0, None, 0x2000), None);
+    }
 
     #[test]
     fn qualification_added_by_the_symbol_table() {
