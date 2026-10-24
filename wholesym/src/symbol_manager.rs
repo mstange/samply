@@ -5,10 +5,10 @@ use std::sync::Arc;
 use debugid::DebugId;
 use samply_symbols::{
     self, AccessPatternHint, AddressInfo, Error, ExternalFileAddressInFileRef,
-    ExternalFileAddressRef, FrameDebugInfo, FunctionNameHandle, LibraryInfo, LoadBinary,
-    LoadExternalFile, LookupAddress, LookupOutput, LookupQuery, MultiArchDisambiguator,
-    SourceFilePath, SourceFilePathHandle, SymbolMapStringInterner, SymbolMapTrait,
-    SymbolNameHandle, SyncAddressInfo,
+    ExternalFileAddressRef, FrameDebugInfo, FunctionInfo, FunctionInfoQuery, FunctionNameHandle,
+    LibraryInfo, LoadBinary, LoadExternalFile, LookupAddress, LookupOutput, LookupQuery,
+    MultiArchDisambiguator, SourceFilePath, SourceFilePathHandle, SymbolMapStringInterner,
+    SymbolMapTrait, SymbolNameHandle, SyncAddressInfo,
 };
 
 use crate::config::SymbolManagerConfig;
@@ -127,6 +127,26 @@ impl SymbolMap {
             LookupOutput::External(frames) => frames,
             LookupOutput::Address(_) => unreachable!("for_external produces External output"),
         }
+    }
+
+    /// Look up the full source info of the function which contains `address`: its
+    /// address range, its inlined calls and its line information.
+    ///
+    /// Like [`SymbolMap::lookup`], this loads external files as needed, for example
+    /// the `.o` files referenced by a mach-O binary without a dSYM. Function and file
+    /// names in the returned [`FunctionInfo`] are handles which can be resolved with
+    /// [`SymbolMap::resolve_function_name`] and [`SymbolMap::resolve_source_file_path`].
+    /// Function names are raw (mangled) names.
+    ///
+    /// To get the source info of all functions, call this for every address from
+    /// [`SymbolMap::iter_symbols`], and skip results whose start address you've
+    /// already seen. Functions without a symbol are not found this way. If you
+    /// go in ascending address order, the cached external file is reused for all
+    /// functions from the same `.o` file, unless the linker reordered functions.
+    pub async fn lookup_function_info(&self, address: LookupAddress) -> Option<FunctionInfo> {
+        let mut q = FunctionInfoQuery::new(&self.inner, address);
+        crate::driver::drive_with_resolver(&mut q, &self.file_resolver).await;
+        q.finish()
     }
 
     /// Returns an abstract "origin token" which can be passed to [`SymbolManager::load_external_file`]

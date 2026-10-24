@@ -528,3 +528,362 @@ mod simple_example {
         .await;
     }
 }
+
+mod function_info {
+    use wholesym::MultiArchDisambiguator;
+
+    use super::*;
+
+    /// A function from `SymbolMap::lookup_function_info`, with the inline stack of
+    /// each code range formatted as "function@file_name:line", outermost first.
+    #[derive(Debug)]
+    struct TestFunction {
+        start_address: u32,
+        size: u32,
+        /// The name of the symbol at the function start, if any.
+        symbol_name: Option<String>,
+        stacks: Vec<(u32, String)>,
+    }
+
+    impl TestFunction {
+        /// The inline stack for the code range containing `offset`.
+        fn stack_at(&self, offset: u32) -> &str {
+            let index = self.stacks.partition_point(|(o, _)| *o <= offset) - 1;
+            &self.stacks[index].1
+        }
+    }
+
+    fn file_name(path: &str) -> &str {
+        path.rsplit('/').next().unwrap()
+    }
+
+    async fn load_symbol_map(
+        bin_path: &Path,
+        redirect_prefixes: &[(&str, PathBuf)],
+        disambiguator: Option<MultiArchDisambiguator>,
+    ) -> wholesym::SymbolMap {
+        let mut config = wholesym::SymbolManagerConfig::default();
+        for (from, to) in redirect_prefixes {
+            config = config.redirect_path_prefix(from, to);
+        }
+        let symbol_manager = wholesym::SymbolManager::with_config(config);
+        symbol_manager
+            .load_symbol_map_for_binary_at_path(bin_path, disambiguator)
+            .await
+            .unwrap()
+    }
+
+    async fn get_all_function_info(
+        bin_path: &Path,
+        redirect_prefixes: &[(&str, PathBuf)],
+        disambiguator: Option<MultiArchDisambiguator>,
+    ) -> Vec<TestFunction> {
+        let symbol_map = load_symbol_map(bin_path, redirect_prefixes, disambiguator).await;
+        collect_function_info(&symbol_map).await
+    }
+
+    /// Look up the function info for every symbol, like a consumer which wants
+    /// the source info of all functions would.
+    async fn collect_function_info(symbol_map: &wholesym::SymbolMap) -> Vec<TestFunction> {
+        let symbols: Vec<(u32, String)> = symbol_map
+            .iter_symbols()
+            .map(|(address, name)| (address, name.into_owned()))
+            .collect();
+        let mut functions: Vec<TestFunction> = Vec::new();
+        for (address, symbol_name) in symbols {
+            let Some(info) = symbol_map
+                .lookup_function_info(LookupAddress::Relative(address))
+                .await
+            else {
+                continue;
+            };
+            if functions
+                .iter()
+                .any(|f| f.start_address == info.start_address)
+            {
+                continue;
+            }
+            let stacks = info
+                .code_ranges
+                .iter()
+                .map(|range| {
+                    let mut frames = Vec::new();
+                    let mut position = range.source_position;
+                    while let Some(index) = position {
+                        let pos = &info.source_positions[index as usize];
+                        let function_name = pos
+                            .function_name
+                            .map(|handle| symbol_map.resolve_function_name(handle).into_owned());
+                        let file = pos.file.map(|handle| {
+                            symbol_map
+                                .resolve_source_file_path(handle)
+                                .raw_path()
+                                .to_owned()
+                        });
+                        frames.push(format!(
+                            "{}@{}:{}",
+                            function_name.as_deref().unwrap_or("?"),
+                            file_name(file.as_deref().unwrap_or("?")),
+                            pos.line.unwrap_or(0)
+                        ));
+                        position = pos.parent;
+                    }
+                    frames.reverse();
+                    (range.offset, frames.join(" > "))
+                })
+                .collect();
+            functions.push(TestFunction {
+                start_address: info.start_address,
+                size: info.size,
+                symbol_name: (info.start_address == address).then_some(symbol_name),
+                stacks,
+            });
+        }
+        functions.sort_by_key(|f| f.start_address);
+        functions
+    }
+
+    fn function_at(functions: &[TestFunction], start_address: u32) -> &TestFunction {
+        functions
+            .iter()
+            .find(|f| f.start_address == start_address)
+            .unwrap_or_else(|| panic!("no function at {start_address:#x}"))
+    }
+
+    fn simple_example_redirect() -> Vec<(&'static str, PathBuf)> {
+        vec![("/Users/mstange/code/samply/fixtures", fixtures_dir())]
+    }
+
+    fn check_simple_example(functions: &[TestFunction]) {
+        let f = function_at(functions, 0x3b08);
+        assert_eq!(f.size, 0x3c);
+        assert_eq!(f.symbol_name.as_deref(), Some("__Z11file2_func1i"));
+        assert_eq!(
+            f.stack_at(0x3b30 - 0x3b08),
+            "_Z11file2_func1i@file2.cpp:7 > _Z11file2_func2i@file2.cpp:11 > _Z11file2_func3ii@file2.h:5"
+        );
+        let f = function_at(functions, 0x3a7c);
+        assert_eq!(
+            f.stack_at(0x3ac0 - 0x3a7c),
+            "_Z11file1_func1i@file1.cpp:9 > _Z11file1_func2i@file1.cpp:13"
+        );
+    }
+
+    /// The debug info is in .o files and in members of the archive libfile23.a.
+    #[tokio::test]
+    async fn mac_oso_simple_example() {
+        let functions = get_all_function_info(
+            &fixtures_dir().join("other/simple-example/out/mac-oso/main"),
+            &simple_example_redirect(),
+            None,
+        )
+        .await;
+        check_simple_example(&functions);
+        // Every function except ___clang_call_terminate has debug info.
+        let names: Vec<_> = functions
+            .iter()
+            .map(|f| f.symbol_name.as_deref().unwrap())
+            .collect();
+        assert!(!names.contains(&"___clang_call_terminate"), "{names:?}");
+        assert!(names.contains(&"_main"), "{names:?}");
+    }
+
+    /// The debug info is in the dSYM.
+    #[tokio::test]
+    async fn mac_dsym_simple_example() {
+        let functions = get_all_function_info(
+            &fixtures_dir().join("other/simple-example/out/mac-dsym/main"),
+            &[],
+            None,
+        )
+        .await;
+        check_simple_example(&functions);
+    }
+
+    /// The DWARF only has the unqualified name for the out-of-line function, so the
+    /// symbol name is needed to get the full name.
+    #[tokio::test]
+    async fn mac_oso_abstract_linkage_names() {
+        let functions = get_all_function_info(
+            &fixtures_dir().join("other/abstract-linkage-names/out/mac-oso/main"),
+            &[("/Users/mstange/code/samply/fixtures", fixtures_dir())],
+            None,
+        )
+        .await;
+        let f = function_at(&functions, 0x360);
+        assert_eq!(f.size, 0x18);
+        assert_eq!(
+            f.symbol_name.as_deref(),
+            Some("__ZNK2ns6Widget6UpdateERNS_5InnerERKNS_6HolderIiEE")
+        );
+        assert_eq!(
+            f.stack_at(0x0),
+            "Update@main.cpp:55 > _ZNK2ns6HolderIiE3GetEv@main.cpp:30"
+        );
+        assert_eq!(
+            f.stack_at(0x4),
+            "Update@main.cpp:55 > _ZNK2ns6Widget5ScaleEi@main.cpp:41"
+        );
+        assert_eq!(f.stack_at(0x14), "Update@main.cpp:56");
+    }
+
+    fn check_linux_simple_example(functions: &[TestFunction]) {
+        assert_eq!(functions.len(), 11);
+        let f = function_at(functions, 0xb74);
+        assert_eq!(f.symbol_name.as_deref(), Some("_Z11file2_func1i"));
+        assert!(
+            f.stacks.iter().any(|(_, stack)| stack
+                == "_Z11file2_func1i@file2.cpp:7 > _Z11file2_func2i@file2.cpp:11 > _Z11file2_func3ii@file2.h:5"),
+            "{:?}",
+            f.stacks
+        );
+    }
+
+    /// The baseline for the split DWARF tests below: the same program without
+    /// split DWARF.
+    #[tokio::test]
+    async fn linux_regular_debuglink() {
+        let functions = get_all_function_info(
+            &fixtures_dir().join("other/simple-example/out/regular-debuglink/main"),
+            &[],
+            None,
+        )
+        .await;
+        check_linux_simple_example(&functions);
+    }
+
+    /// Split DWARF, with the DWO units in a .dwp file next to the binary.
+    #[tokio::test]
+    async fn linux_with_dwp() {
+        let functions = get_all_function_info(
+            &fixtures_dir().join("other/simple-example/out/with-dwp/main"),
+            &[],
+            None,
+        )
+        .await;
+        check_linux_simple_example(&functions);
+    }
+
+    /// Split DWARF, with the DWO units in separate .dwo files. After getting the
+    /// function info, frame lookups which need the .dwo files still work.
+    #[tokio::test]
+    async fn linux_with_dwo() {
+        let symbol_map = load_symbol_map(
+            &fixtures_dir().join("other/simple-example/out/with-dwo/main"),
+            &[("/home/ubuntu/code/samply/fixtures", fixtures_dir())],
+            None,
+        )
+        .await;
+        let functions = collect_function_info(&symbol_map).await;
+        check_linux_simple_example(&functions);
+
+        // Look up an address in the innermost inlined call. This needs the DWO
+        // unit, which must not have been marked as unavailable.
+        let f = function_at(&functions, 0xb74);
+        let (offset, _) = f
+            .stacks
+            .iter()
+            .find(|(_, stack)| stack.ends_with("_Z11file2_func3ii@file2.h:5"))
+            .unwrap();
+        let address_info = symbol_map
+            .lookup(LookupAddress::Relative(0xb74 + offset))
+            .await
+            .unwrap();
+        let frames: Vec<_> = address_info
+            .frames
+            .unwrap()
+            .iter()
+            .map(|frame| {
+                symbol_map
+                    .resolve_function_name(frame.function.unwrap())
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(
+            frames,
+            vec![
+                "file2_func3(int, int)",
+                "file2_func2(int)",
+                "file2_func1(int)"
+            ]
+        );
+    }
+
+    /// Functions written in assembly have line information but no function entry
+    /// in the DWARF. Their source info comes from the line table.
+    #[tokio::test]
+    async fn mac_oso_assembly() {
+        let functions = get_all_function_info(
+            &fixtures_dir().join("other/macho-asm/out/mac-oso/main"),
+            &[(
+                "/Users/mstange/mozilla-source/samply-dump/fixtures",
+                fixtures_dir(),
+            )],
+            None,
+        )
+        .await;
+        let f = function_at(&functions, 0x33c);
+        assert_eq!(f.symbol_name.as_deref(), Some("_asm_add_one"));
+        assert_eq!(f.size, 0x8);
+        assert_eq!(
+            f.stacks,
+            vec![
+                (0x0, "_asm_add_one@asm.s:7".to_string()),
+                (0x4, "_asm_add_one@asm.s:8".to_string()),
+            ]
+        );
+        let f = function_at(&functions, 0x344);
+        assert_eq!(f.stack_at(0x8), "_asm_double@asm.s:15");
+        assert_eq!(
+            function_at(&functions, 0x328).stack_at(0x0),
+            "main@main.c:4"
+        );
+    }
+
+    /// dsymutil drops the line table of the assembly file, so the dSYM has no
+    /// source info for the assembly functions.
+    #[tokio::test]
+    async fn mac_dsym_assembly() {
+        let functions = get_all_function_info(
+            &fixtures_dir().join("other/macho-asm/out/mac-dsym/main"),
+            &[],
+            None,
+        )
+        .await;
+        let starts: Vec<_> = functions.iter().map(|f| f.start_address).collect();
+        assert_eq!(starts, vec![0x328]);
+    }
+
+    /// The same for an ELF binary with the DWARF in the binary itself.
+    #[tokio::test]
+    async fn elf_assembly() {
+        let functions =
+            get_all_function_info(&fixtures_dir().join("other/elf-asm/out/main"), &[], None).await;
+        let summary: Vec<_> = functions
+            .iter()
+            .map(|f| (f.start_address, f.size, f.symbol_name.as_deref().unwrap()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (0x1120, 0xe, "compute"),
+                (0x1130, 0x22, "_start"),
+                (0x1154, 0x4, "asm_add_one"),
+                (0x1158, 0x5, "asm_double"),
+            ]
+        );
+        let f = function_at(&functions, 0x1158);
+        assert_eq!(
+            f.stacks,
+            vec![
+                (0x0, "asm_double@asm.s:14".to_string()),
+                (0x2, "asm_double@asm.s:15".to_string()),
+                (0x4, "asm_double@asm.s:16".to_string()),
+            ]
+        );
+        assert_eq!(
+            function_at(&functions, 0x1120).stack_at(0x0),
+            "compute@start.c:4"
+        );
+    }
+}

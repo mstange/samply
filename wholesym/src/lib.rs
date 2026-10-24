@@ -157,11 +157,12 @@ pub use download_error::DownloadError;
 pub use samply_debugid::{CodeId, ElfBuildId, PeCodeId};
 pub use samply_symbols;
 pub use samply_symbols::{
-    AccessPatternHint, AddressInfo, Error, ExternalFileAddressInFileRef, ExternalFileAddressRef,
-    ExternalFileRef, ExternalFileSymbolMap, FrameDebugInfo, FramesLookupResult, FunctionNameHandle,
-    FunctionNameIndex, LibraryInfo, LookupAddress, MappedPath, MultiArchDisambiguator,
-    SourceFilePath, SourceFilePathHandle, SourceFilePathIndex, SymbolInfo, SymbolMapGeneration,
-    SymbolNameHandle, SymbolNameIndex, SyncAddressInfo,
+    AccessPatternHint, AddressInfo, CodeRange, Error, ExternalFileAddressInFileRef,
+    ExternalFileAddressRef, ExternalFileRef, ExternalFileSymbolMap, FrameDebugInfo,
+    FramesLookupResult, FunctionInfo, FunctionNameHandle, FunctionNameIndex, LibraryInfo,
+    LookupAddress, MappedPath, MultiArchDisambiguator, SourceFilePath, SourceFilePathHandle,
+    SourceFilePathIndex, SourcePosition, SymbolInfo, SymbolMapGeneration, SymbolNameHandle,
+    SymbolNameIndex, SyncAddressInfo,
 };
 pub use symbol_manager::{SymbolFileOrigin, SymbolManager, SymbolMap};
 pub use symbol_manager_observer::SymbolManagerObserver;
