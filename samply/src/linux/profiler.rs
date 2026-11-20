@@ -173,10 +173,7 @@ pub fn run(
     let mut wait_status = process.wait().unwrap();
 
     for i in 2..=iteration_count {
-        let previous_run_exited_with_success = match &wait_status {
-            WaitStatus::Exited(_pid, exit_code) => ExitStatus::from_raw(*exit_code).success(),
-            _ => false,
-        };
+        let previous_run_exited_with_success = exit_status_from_wait_status(&wait_status).success();
         if !ignore_exit_code && !previous_run_exited_with_success {
             eprintln!(
                 "Skipping remaining iterations due to non-success exit status: {wait_status:?}"
@@ -232,12 +229,24 @@ pub fn run(
         .join()
         .expect("couldn't join observer thread");
 
-    let exit_status = match wait_status {
-        WaitStatus::Exited(_pid, exit_code) => ExitStatus::from_raw(exit_code),
-        _ => ExitStatus::default(),
-    };
+    let exit_status = exit_status_from_wait_status(&wait_status);
 
     Ok((profile, exit_status))
+}
+
+/// Converts nix's decoded wait status back into a std `ExitStatus`.
+///
+/// `ExitStatus::from_raw` takes a raw wait status, not an exit code: the exit
+/// code lives in bits 8..16, and the low 7 bits hold the signal that killed
+/// the process, or 0 for a normal exit.
+fn exit_status_from_wait_status(wait_status: &WaitStatus) -> ExitStatus {
+    match wait_status {
+        WaitStatus::Exited(_pid, exit_code) => ExitStatus::from_raw((exit_code & 0xff) << 8),
+        WaitStatus::Signaled(_pid, signal, _core_dumped) => {
+            ExitStatus::from_raw(*signal as i32 & 0x7f)
+        }
+        _ => ExitStatus::default(),
+    }
 }
 
 fn start_profiling_pid(
@@ -716,4 +725,26 @@ fn get_process_cmdline(pid: u32) -> std::io::Result<(String, Vec<String>)> {
     };
 
     Ok((exe_name, cmdline))
+}
+
+#[cfg(test)]
+mod test {
+    use std::os::unix::process::ExitStatusExt;
+
+    use nix::sys::signal::Signal;
+    use nix::sys::wait::WaitStatus;
+    use nix::unistd::Pid;
+
+    use super::exit_status_from_wait_status;
+
+    #[test]
+    fn exit_status_from_wait_status_keeps_codes_and_signals() {
+        let pid = Pid::from_raw(1);
+        let exited = exit_status_from_wait_status(&WaitStatus::Exited(pid, 3));
+        assert_eq!(exited.code(), Some(3));
+        let killed =
+            exit_status_from_wait_status(&WaitStatus::Signaled(pid, Signal::SIGTERM, false));
+        assert_eq!(killed.code(), None);
+        assert_eq!(killed.signal(), Some(Signal::SIGTERM as i32));
+    }
 }

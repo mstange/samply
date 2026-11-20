@@ -24,6 +24,8 @@
  - All platforms: A malformed `.syms.json` file, a request for a profile whose file has been deleted, or a request body that isn't valid UTF-8 no longer makes samply panic. samply reports an error instead.
  - Linux: `samply import` of a `perf.data` file with `sched:sched_switch` samples now uses the first non-tracepoint event as the main sampling event, and it ends an off-CPU period at the thread's next `sched_switch` sample, so off-CPU time is no longer attributed to a later stack. (#905)
  - Windows: JS functions from different V8 isolates no longer get each other's script URLs, because the script information is now keyed by the ScriptContextID as well. (#903)
+ - Linux: `samply record` reported success for every profiled command, whatever exit code the command actually returned.
+ - macOS and Linux: If the profiled command is killed by a signal, `samply record` now exits with 128 plus the signal number, as shells do, rather than with 0.
 
 ## 0.13.1 - 2025-02-01
 

@@ -281,7 +281,24 @@ async fn do_record_action(record_args: cli::RecordArgs, config: &Config) {
         store.finish().await;
     }
 
-    std::process::exit(exit_status.code().unwrap_or(0));
+    std::process::exit(exit_code_for_command_status(exit_status));
+}
+
+/// The exit code samply exits with after the profiled command ended with
+/// `exit_status`. A command killed by a signal gets 128 plus the signal number,
+/// as in shells.
+fn exit_code_for_command_status(exit_status: std::process::ExitStatus) -> i32 {
+    if let Some(code) = exit_status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = exit_status.signal() {
+            return 128 + signal;
+        }
+    }
+    1
 }
 
 fn convert_file_to_profile(
@@ -426,4 +443,23 @@ async fn serve_profile(
     }
 
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod exit_code_test {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    use super::exit_code_for_command_status;
+
+    #[test]
+    fn exit_codes_and_signals() {
+        assert_eq!(exit_code_for_command_status(ExitStatus::from_raw(0)), 0);
+        assert_eq!(
+            exit_code_for_command_status(ExitStatus::from_raw(3 << 8)),
+            3
+        );
+        // Killed by SIGTERM (15).
+        assert_eq!(exit_code_for_command_status(ExitStatus::from_raw(15)), 143);
+    }
 }
