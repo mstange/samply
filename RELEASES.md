@@ -17,6 +17,14 @@
  - Linux: Add support for LoongArch64, both for recording and for importing `perf.data` files.
  - Windows: The Microsoft Symbol Server is enabled by default in the generated config file, so system library symbols work without `--windows-symbol-server`.
 
+### Fixes
+
+ - All platforms: samply looked for a user-supplied `.syms.json` symbol file under the wrong name for the default `.jslb.gz` profiles, because only the last extension was replaced: it used `profile.jslb.syms.json` instead of `profile.syms.json`.
+ - All platforms: The profile store and symbol cache databases no longer fail or panic when two samply processes write to them at the same time.
+ - All platforms: A malformed `.syms.json` file, a request for a profile whose file has been deleted, or a request body that isn't valid UTF-8 no longer makes samply panic. samply reports an error instead.
+ - Linux: `samply import` of a `perf.data` file with `sched:sched_switch` samples now uses the first non-tracepoint event as the main sampling event, and it ends an off-CPU period at the thread's next `sched_switch` sample, so off-CPU time is no longer attributed to a later stack. (#905)
+ - Windows: JS functions from different V8 isolates no longer get each other's script URLs, because the script information is now keyed by the ScriptContextID as well. (#903)
+
 ## 0.13.1 - 2025-02-01
 
 ## 0.13.0 - 2025-02-01
