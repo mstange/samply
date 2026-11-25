@@ -40,6 +40,7 @@ use super::pe_mappings::{PeMappings, SuspectedPeMapping};
 use super::processes::Processes;
 use super::rss_stat::{RssStat, MM_ANONPAGES, MM_FILEPAGES, MM_SHMEMPAGES, MM_SWAPENTS};
 use super::svma_file_range::compute_vma_bias;
+use super::thread::Thread;
 use super::vdso::VdsoObject;
 use crate::shared::context_switch::{ContextSwitchHandler, OffCpuSampleGroup};
 use crate::shared::jit_category_manager::JitCategoryManager;
@@ -55,7 +56,7 @@ use crate::shared::synthetic_jit_library::SyntheticJitLibrary;
 use crate::shared::timestamp_converter::TimestampConverter;
 use crate::shared::types::{StackFrame, StackMode};
 use crate::shared::unresolved_samples::{
-    UnresolvedSamples, UnresolvedStackHandle, UnresolvedStacks,
+    ExtraLabelFrames, UnresolvedSamples, UnresolvedStackHandle, UnresolvedStacks,
 };
 use crate::shared::utils::open_file_with_fallback;
 
@@ -107,6 +108,9 @@ pub struct Converter<A: Arch> {
 
     /// Whether to emit context switch markers.
     should_emit_cswitch_markers: bool,
+    /// The process and thread label frames for samples on the per-CPU threads,
+    /// keyed by the thread's label and the process's name.
+    cpu_track_label_frames: HashMap<(StringHandle, StringHandle), ExtraLabelFrames>,
 }
 
 struct SimpleperfConverterData {
@@ -213,6 +217,7 @@ impl<A: Arch> Converter<A> {
             call_chain_return_addresses_are_preadjusted,
             should_emit_jit_markers: profile_creation_props.should_emit_jit_markers,
             should_emit_cswitch_markers: profile_creation_props.should_emit_cswitch_markers,
+            cpu_track_label_frames: HashMap::new(),
         }
     }
 
@@ -343,34 +348,31 @@ impl<A: Arch> Converter<A> {
                 CpuDelta::from_nanos(0)
             };
 
-            let label_frame = self.profile.handle_for_frame_with_label(
-                thread.thread_label,
-                CategoryHandle::OTHER,
-                FrameFlags::empty(),
+            let label_frames = cpu_track_label_frames(
+                &mut self.profile,
+                &mut self.cpu_track_label_frames,
+                process.name.as_deref(),
+                pid,
+                thread,
+                tid,
             );
-            process.unresolved_samples.add_sample(
+            process.unresolved_samples.add_sample_with_label_frames(
                 thread_handle,
                 profile_timestamp,
                 timestamp,
                 stack_index,
                 cpu_delta,
                 1,
-                Some(label_frame),
+                label_frames,
             );
-
-            let label_frame = self.profile.handle_for_frame_with_label(
-                thread.thread_label,
-                CategoryHandle::OTHER,
-                FrameFlags::empty(),
-            );
-            process.unresolved_samples.add_sample(
+            process.unresolved_samples.add_sample_with_label_frames(
                 cpus.combined_thread_handle(),
                 profile_timestamp,
                 timestamp,
                 stack_index,
                 CpuDelta::ZERO,
                 1,
-                Some(label_frame),
+                label_frames,
             );
         }
     }
@@ -2009,4 +2011,43 @@ impl Marker for MmapMarker {
     fn field_values(&self) -> StringHandle {
         self.0
     }
+}
+
+/// The label frames for a sample on a per-CPU thread: the process name, then
+/// the thread name. They contain no pid or tid, so that the samples of
+/// processes and threads with the same names, for example those of several
+/// launches of an app, go into the same call tree nodes.
+fn cpu_track_label_frames(
+    profile: &mut Profile,
+    cache: &mut HashMap<(StringHandle, StringHandle), ExtraLabelFrames>,
+    process_name: Option<&str>,
+    pid: i32,
+    thread: &Thread,
+    tid: i32,
+) -> ExtraLabelFrames {
+    let process_name_handle = profile.handle_for_string(process_name.unwrap_or(""));
+    *cache
+        .entry((thread.thread_label, process_name_handle))
+        .or_insert_with(|| {
+            let process_label = match process_name {
+                Some(name) => profile.handle_for_string(name),
+                None => profile.handle_for_string(&format!("Process {pid}")),
+            };
+            let thread_label = match &thread.name {
+                Some(name) => profile.handle_for_string(name),
+                None => profile.handle_for_string(&format!("Thread {tid}")),
+            };
+            ExtraLabelFrames::two(
+                profile.handle_for_frame_with_label(
+                    process_label,
+                    CategoryHandle::OTHER,
+                    FrameFlags::empty(),
+                ),
+                profile.handle_for_frame_with_label(
+                    thread_label,
+                    CategoryHandle::OTHER,
+                    FrameFlags::empty(),
+                ),
+            )
+        })
 }

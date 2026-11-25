@@ -39,13 +39,35 @@ impl UnresolvedSamples {
         weight: i32,
         extra_label_frame: Option<FrameHandle>,
     ) {
+        self.add_sample_with_label_frames(
+            thread_handle,
+            timestamp,
+            timestamp_mono,
+            stack,
+            cpu_delta,
+            weight,
+            extra_label_frame.into(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_sample_with_label_frames(
+        &mut self,
+        thread_handle: ThreadHandle,
+        timestamp: Timestamp,
+        timestamp_mono: u64,
+        stack: UnresolvedStackHandle,
+        cpu_delta: CpuDelta,
+        weight: i32,
+        extra_label_frames: ExtraLabelFrames,
+    ) {
         let sample_index = self.samples_and_markers.len();
         self.samples_and_markers.push(UnresolvedSampleOrMarker {
             thread_handle,
             timestamp,
             timestamp_mono,
             stack,
-            extra_label_frame,
+            extra_label_frames,
             sample_or_marker: SampleOrMarker::Sample(SampleData { weight, cpu_delta }),
         });
         self.prev_sample_info_per_thread.insert(
@@ -85,7 +107,7 @@ impl UnresolvedSamples {
                         timestamp,
                         timestamp_mono,
                         stack,
-                        extra_label_frame,
+                        extra_label_frames: extra_label_frame.into(),
                         sample_or_marker: SampleOrMarker::Sample(SampleData {
                             weight,
                             cpu_delta: CpuDelta::ZERO,
@@ -102,7 +124,7 @@ impl UnresolvedSamples {
                     timestamp,
                     timestamp_mono,
                     stack,
-                    extra_label_frame,
+                    extra_label_frames: extra_label_frame.into(),
                     sample_or_marker: SampleOrMarker::Sample(SampleData {
                         weight,
                         cpu_delta: CpuDelta::ZERO,
@@ -129,9 +151,36 @@ impl UnresolvedSamples {
             timestamp,
             timestamp_mono,
             stack,
-            extra_label_frame: None,
+            extra_label_frames: ExtraLabelFrames::default(),
             sample_or_marker: SampleOrMarker::MarkerHandle(marker_handle),
         });
+    }
+}
+
+/// Label frames that go above a sample's stack, outermost first. For example,
+/// a sample on a per-CPU thread gets its process and its thread as label
+/// frames.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExtraLabelFrames {
+    pub outer: Option<FrameHandle>,
+    pub inner: Option<FrameHandle>,
+}
+
+impl ExtraLabelFrames {
+    pub fn two(outer: FrameHandle, inner: FrameHandle) -> Self {
+        Self {
+            outer: Some(outer),
+            inner: Some(inner),
+        }
+    }
+}
+
+impl From<Option<FrameHandle>> for ExtraLabelFrames {
+    fn from(frame: Option<FrameHandle>) -> Self {
+        Self {
+            outer: frame,
+            inner: None,
+        }
     }
 }
 
@@ -141,7 +190,7 @@ pub struct UnresolvedSampleOrMarker {
     pub timestamp: Timestamp,
     pub timestamp_mono: u64,
     pub stack: UnresolvedStackHandle,
-    pub extra_label_frame: Option<FrameHandle>,
+    pub extra_label_frames: ExtraLabelFrames,
     pub sample_or_marker: SampleOrMarker,
 }
 

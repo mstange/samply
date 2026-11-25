@@ -93,7 +93,7 @@ impl ProcessSampleData {
                 timestamp,
                 stack,
                 sample_or_marker,
-                extra_label_frame,
+                extra_label_frames,
                 ..
             } = sample;
 
@@ -103,7 +103,7 @@ impl ProcessSampleData {
                 process_handle,
                 stack_frame_scratch_buf,
                 &lib_mappings_hierarchy,
-                extra_label_frame,
+                extra_label_frames,
             );
             let mut frames = StackDepthLimitingFrameIter::new(profile, frames, user_category);
             let stack_handle = profile.handle_for_stack_frames(move |p| frames.next(p));

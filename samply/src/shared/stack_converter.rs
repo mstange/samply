@@ -9,6 +9,7 @@ use fxprof_processed_profile::{
 use super::jit_category_manager::{JsFrame, JsName};
 use super::lib_mappings::{AndroidArtInfo, JitSymbolInfo, LibMappingsHierarchy};
 use super::types::{StackFrame, StackMode};
+use super::unresolved_samples::ExtraLabelFrames;
 
 #[derive(Debug)]
 pub struct StackConverter {
@@ -51,6 +52,7 @@ struct LibartFilteringIter<'c, I: Iterator<Item = SecondPassFrameInfo>> {
 struct ConvertedStackIterD<I: Iterator<Item = SecondPassFrameInfo>> {
     inner: I,
     pending_frame_handle: Option<FrameHandle>,
+    pending_inner_label_frame: Option<FrameHandle>,
     js_name_for_baseline_interpreter: Option<JsName>,
 }
 
@@ -211,6 +213,9 @@ impl<I: Iterator<Item = SecondPassFrameInfo>> ConvertedStackIterD<I> {
         if let Some(pending_frame_handle) = self.pending_frame_handle.take() {
             return Some(pending_frame_handle);
         }
+        if let Some(label_frame) = self.pending_inner_label_frame.take() {
+            return Some(label_frame);
+        }
         let SecondPassFrameInfo {
             location,
             category,
@@ -332,7 +337,7 @@ impl StackConverter {
         process: ProcessHandle,
         stack: &'a [StackFrame],
         lib_mappings: &'a LibMappingsHierarchy,
-        extra_first_frame: Option<FrameHandle>,
+        extra_label_frames: ExtraLabelFrames,
     ) -> ConvertedStackIter<'a> {
         let pass1 = FirstPassIter(stack.iter().cloned().rev());
         let pass2 = SecondPassIter {
@@ -350,7 +355,8 @@ impl StackConverter {
         };
         let pass4 = ConvertedStackIterD {
             inner: pass3,
-            pending_frame_handle: extra_first_frame,
+            pending_frame_handle: extra_label_frames.outer,
+            pending_inner_label_frame: extra_label_frames.inner,
             js_name_for_baseline_interpreter: None,
         };
         ConvertedStackIter(pass4)
