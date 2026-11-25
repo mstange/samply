@@ -442,6 +442,9 @@ impl<A: Arch> Converter<A> {
                 .handle_switch_out(timestamp_mono, &mut thread.context_switch_data);
         }
 
+        if !self.should_emit_cswitch_markers {
+            return;
+        }
         if let (Some(cpu_index), Some(cpus)) = (e.cpu, &mut self.cpus) {
             let stack_index = self.unresolved_stacks.convert(stack.iter().rev().cloned());
             let cpu = cpus.get_mut(cpu_index as usize, &mut self.profile);
