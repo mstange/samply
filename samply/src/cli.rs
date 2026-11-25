@@ -319,6 +319,13 @@ pub struct ProfileCreationArgs {
     #[arg(long)]
     pub per_cpu_threads: bool,
 
+    /// With --per-cpu-threads, replace the numbers in the process and thread
+    /// names that label the samples on the per-CPU threads with "N". Then
+    /// threads like "binder:1234_5", or the processes of several launches of
+    /// an app, end up in the same call tree nodes.
+    #[arg(long)]
+    pub per_cpu_labels_without_numbers: bool,
+
     /// Emit a JitFunctionAdd markers when a JIT function is added.
     #[arg(long)]
     pub jit_markers: bool,
@@ -544,6 +551,7 @@ impl ProfileCreationArgs {
             fold_recursive_prefix: self.fold_recursive_prefix,
             unlink_aux_files: self.unlink_aux_files,
             create_per_cpu_threads: self.per_cpu_threads,
+            per_cpu_labels_without_numbers: self.per_cpu_labels_without_numbers,
             arg_count_to_include_in_process_name: self.include_args,
             override_arch: None,
             presymbolicate: self.presymbolicate,

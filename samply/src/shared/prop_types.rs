@@ -102,6 +102,9 @@ pub struct ProfileCreationProps {
     /// Whether to emit context switch markers.
     #[allow(dead_code)]
     pub should_emit_cswitch_markers: bool,
+    /// Whether to replace the numbers in the labels of per-CPU samples.
+    #[allow(dead_code)]
+    pub per_cpu_labels_without_numbers: bool,
 }
 
 impl ProfileCreationProps {

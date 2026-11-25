@@ -111,6 +111,7 @@ pub struct Converter<A: Arch> {
     /// The process and thread label frames for samples on the per-CPU threads,
     /// keyed by the thread's label and the process's name.
     cpu_track_label_frames: HashMap<(StringHandle, StringHandle), ExtraLabelFrames>,
+    per_cpu_labels_without_numbers: bool,
 }
 
 struct SimpleperfConverterData {
@@ -218,6 +219,7 @@ impl<A: Arch> Converter<A> {
             should_emit_jit_markers: profile_creation_props.should_emit_jit_markers,
             should_emit_cswitch_markers: profile_creation_props.should_emit_cswitch_markers,
             cpu_track_label_frames: HashMap::new(),
+            per_cpu_labels_without_numbers: profile_creation_props.per_cpu_labels_without_numbers,
         }
     }
 
@@ -351,6 +353,7 @@ impl<A: Arch> Converter<A> {
             let label_frames = cpu_track_label_frames(
                 &mut self.profile,
                 &mut self.cpu_track_label_frames,
+                self.per_cpu_labels_without_numbers,
                 process.name.as_deref(),
                 pid,
                 thread,
@@ -2016,10 +2019,12 @@ impl Marker for MmapMarker {
 /// The label frames for a sample on a per-CPU thread: the process name, then
 /// the thread name. They contain no pid or tid, so that the samples of
 /// processes and threads with the same names, for example those of several
-/// launches of an app, go into the same call tree nodes.
+/// launches of an app, go into the same call tree nodes. With
+/// `without_numbers`, the numbers in the names are replaced with "N".
 fn cpu_track_label_frames(
     profile: &mut Profile,
     cache: &mut HashMap<(StringHandle, StringHandle), ExtraLabelFrames>,
+    without_numbers: bool,
     process_name: Option<&str>,
     pid: i32,
     thread: &Thread,
@@ -2029,14 +2034,23 @@ fn cpu_track_label_frames(
     *cache
         .entry((thread.thread_label, process_name_handle))
         .or_insert_with(|| {
-            let process_label = match process_name {
-                Some(name) => profile.handle_for_string(name),
-                None => profile.handle_for_string(&format!("Process {pid}")),
+            let label = |name: String| {
+                if without_numbers {
+                    replace_numbers(&name)
+                } else {
+                    name
+                }
             };
-            let thread_label = match &thread.name {
-                Some(name) => profile.handle_for_string(name),
-                None => profile.handle_for_string(&format!("Thread {tid}")),
-            };
+            let process_label = label(match process_name {
+                Some(name) => name.to_string(),
+                None => format!("Process {pid}"),
+            });
+            let thread_label = label(match &thread.name {
+                Some(name) => name.clone(),
+                None => format!("Thread {tid}"),
+            });
+            let process_label = profile.handle_for_string(&process_label);
+            let thread_label = profile.handle_for_string(&thread_label);
             ExtraLabelFrames::two(
                 profile.handle_for_frame_with_label(
                     process_label,
@@ -2050,4 +2064,160 @@ fn cpu_track_label_frames(
                 ),
             )
         })
+}
+
+/// Replace every run of ASCII digits with "N", e.g. "binder:1234_5" with
+/// "binder:N_N".
+fn replace_numbers(name: &str) -> String {
+    let mut result = String::with_capacity(name.len());
+    let mut in_number = false;
+    for c in name.chars() {
+        if c.is_ascii_digit() {
+            if !in_number {
+                result.push('N');
+                in_number = true;
+            }
+        } else {
+            result.push(c);
+            in_number = false;
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use fxprof_processed_profile::{
+        CategoryHandle, FrameFlags, FrameHandle, Profile, ReferenceTimestamp, SamplingInterval,
+        Timestamp,
+    };
+
+    use super::{cpu_track_label_frames, replace_numbers};
+    use crate::linux_shared::thread::Thread;
+
+    fn label_frame(profile: &mut Profile, label: &str) -> FrameHandle {
+        let label = profile.handle_for_string(label);
+        profile.handle_for_frame_with_label(label, CategoryHandle::OTHER, FrameFlags::empty())
+    }
+
+    /// Returns the (outer, inner) label frames for a sample of the thread `tid`,
+    /// named `thread_name`, in the process `pid`, named `process_name`.
+    fn label_frames(
+        profile: &mut Profile,
+        without_numbers: bool,
+        process_name: Option<&str>,
+        pid: i32,
+        thread_name: Option<&str>,
+        tid: i32,
+    ) -> (FrameHandle, FrameHandle) {
+        let process =
+            profile.add_process("p", pid as u32, Timestamp::from_millis_since_reference(0.0));
+        let thread_handle = profile.add_thread(
+            process,
+            tid as u32,
+            Timestamp::from_millis_since_reference(0.0),
+            false,
+        );
+        // The thread label contains the pid and tid, like the labels samply
+        // makes for threads.
+        let thread_label = profile.handle_for_string(&format!("thread (pid: {pid}, tid: {tid})"));
+        let thread = Thread::new(
+            thread_handle,
+            thread_label,
+            thread_name.map(ToOwned::to_owned),
+        );
+        let frames = cpu_track_label_frames(
+            profile,
+            &mut HashMap::new(),
+            without_numbers,
+            process_name,
+            pid,
+            &thread,
+            tid,
+        );
+        (frames.outer.unwrap(), frames.inner.unwrap())
+    }
+
+    #[test]
+    fn per_cpu_label_frames() {
+        let mut profile = Profile::new(
+            "test",
+            ReferenceTimestamp::from_millis_since_unix_epoch(0.0),
+            SamplingInterval::from_millis(1),
+        );
+        let app = label_frame(&mut profile, "org.example.app");
+
+        // Two launches of the same app: the process frames are the same, and
+        // the thread frames have the thread name without pid or tid.
+        let first = label_frames(
+            &mut profile,
+            false,
+            Some("org.example.app"),
+            1234,
+            Some("binder:1234_5"),
+            1240,
+        );
+        let second = label_frames(
+            &mut profile,
+            false,
+            Some("org.example.app"),
+            5678,
+            Some("binder:5678_9"),
+            5690,
+        );
+        assert_eq!(first, (app, label_frame(&mut profile, "binder:1234_5")));
+        assert_eq!(second, (app, label_frame(&mut profile, "binder:5678_9")));
+
+        // With --per-cpu-labels-without-numbers, both binder threads get the same frame.
+        let binder = label_frame(&mut profile, "binder:N_N");
+        let first = label_frames(
+            &mut profile,
+            true,
+            Some("org.example.app"),
+            1234,
+            Some("binder:1234_5"),
+            1240,
+        );
+        let second = label_frames(
+            &mut profile,
+            true,
+            Some("org.example.app"),
+            5678,
+            Some("binder:5678_9"),
+            5690,
+        );
+        assert_eq!(first, (app, binder));
+        assert_eq!(second, (app, binder));
+
+        // Without names, the labels fall back to the pid and tid.
+        let unnamed = label_frames(&mut profile, false, None, 42, None, 43);
+        assert_eq!(
+            unnamed,
+            (
+                label_frame(&mut profile, "Process 42"),
+                label_frame(&mut profile, "Thread 43")
+            )
+        );
+        let unnamed = label_frames(&mut profile, true, None, 42, None, 43);
+        assert_eq!(
+            unnamed,
+            (
+                label_frame(&mut profile, "Process N"),
+                label_frame(&mut profile, "Thread N")
+            )
+        );
+    }
+
+    #[test]
+    fn test_replace_numbers() {
+        assert_eq!(replace_numbers("binder:1234_5"), "binder:N_N");
+        assert_eq!(replace_numbers("Thread <42>"), "Thread <N>");
+        assert_eq!(
+            replace_numbers("org.mozilla.fenix:sandboxed_tab_31"),
+            "org.mozilla.fenix:sandboxed_tab_N"
+        );
+        assert_eq!(replace_numbers("Gecko"), "Gecko");
+    }
 }
