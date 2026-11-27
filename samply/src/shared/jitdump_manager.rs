@@ -7,6 +7,10 @@ use fxprof_processed_profile::{
 use linux_perf_data::jitdump::{JitDumpReader, JitDumpRecord, JitDumpRecordType};
 use linux_perf_data::Endianness;
 
+use super::interpreter::{
+    interpreted_code_range, InterpreterInfo, SAMPLY_JIT_INTERPRETED_CODE,
+    SAMPLY_JIT_INTERPRETED_CODE_FREE, SAMPLY_JIT_INTERPRETER,
+};
 use super::jit_category_manager::{
     category_color_from_name, DeclaredJitCategories, JitCategoryManager,
 };
@@ -14,6 +18,7 @@ use super::jit_function_add_marker::JitFunctionAddMarker;
 use super::jit_function_recycler::JitFunctionRecycler;
 use super::lib_mappings::{
     LibMappingAdd, LibMappingInfo, LibMappingMove, LibMappingOp, LibMappingOpQueue,
+    LibMappingRemove,
 };
 use super::timestamp_converter::TimestampConverter;
 use super::utils::open_file_with_fallback;
@@ -93,6 +98,13 @@ impl JitDumpManager {
         }
     }
 
+    /// The interpreters declared by SAMPLY_JIT_INTERPRETER records so far.
+    /// Only the macOS sampler walks interpreter frames.
+    #[cfg(target_os = "macos")]
+    pub fn interpreters(&self) -> impl Iterator<Item = &InterpreterInfo> {
+        self.processors.iter().flat_map(|p| p.interpreters.iter())
+    }
+
     pub fn finish(
         mut self,
         jit_category_manager: &mut JitCategoryManager,
@@ -123,11 +135,16 @@ struct SingleJitDumpProcessor {
     /// Pretend that all JIT code is located in sequence, without gaps, in
     /// the order of JIT_CODE_LOAD entries in the file. A given JIT function's
     /// relative address is the sum of the `code_size`s of all the `JIT_CODE_LOAD`
-    /// entries that came before it in the file.
+    /// entries that came before it in the file. SAMPLY_JIT_INTERPRETED_CODE
+    /// records take up their `code_size` in the same sequence.
     cumulative_address: u32,
 
     /// The categories this file declared with SAMPLY_JIT_CATEGORY records.
     declared_categories: DeclaredJitCategories,
+
+    interpreters: Vec<InterpreterInfo>,
+    /// The synthetic start address of the interpreted code for each key.
+    interpreted_code_starts: std::collections::HashMap<u64, u64>,
 }
 
 impl SingleJitDumpProcessor {
@@ -144,6 +161,8 @@ impl SingleJitDumpProcessor {
             thread_handle,
             cumulative_address: 0,
             declared_categories: DeclaredJitCategories::default(),
+            interpreters: Vec::new(),
+            interpreted_code_starts: Default::default(),
         }
     }
 
@@ -162,6 +181,9 @@ impl SingleJitDumpProcessor {
             match next_record_header.record_type {
                 JitDumpRecordType::JIT_CODE_LOAD
                 | SAMPLY_JIT_CATEGORY
+                | JitDumpRecordType(SAMPLY_JIT_INTERPRETER)
+                | JitDumpRecordType(SAMPLY_JIT_INTERPRETED_CODE)
+                | JitDumpRecordType(SAMPLY_JIT_INTERPRETED_CODE_FREE)
                 | JitDumpRecordType::JIT_CODE_MOVE
                 | JitDumpRecordType::JIT_CODE_UNWINDING_INFO
                 | JitDumpRecordType::JIT_CODE_CLOSE => {
@@ -181,6 +203,99 @@ impl SingleJitDumpProcessor {
             let Ok(Some(raw_jitdump_record)) = reader.next_record() else {
                 break;
             };
+            let endian = raw_jitdump_record.endian;
+            let read_u32 = move |b: &[u8]| {
+                let bytes: [u8; 4] = b.try_into().unwrap();
+                match endian {
+                    Endianness::LittleEndian => u32::from_le_bytes(bytes),
+                    Endianness::BigEndian => u32::from_be_bytes(bytes),
+                }
+            };
+            let read_u64 = move |b: &[u8]| -> Option<u64> {
+                let low = u64::from(read_u32(b.get(..4)?));
+                let high = u64::from(read_u32(b.get(4..8)?));
+                Some(match endian {
+                    Endianness::LittleEndian => low | (high << 32),
+                    Endianness::BigEndian => (low << 32) | high,
+                })
+            };
+            match raw_jitdump_record.record_type.0 {
+                SAMPLY_JIT_INTERPRETER => {
+                    let body = raw_jitdump_record.body.as_slice();
+                    if let Some(info) = InterpreterInfo::parse(read_u32, &body) {
+                        if !self.interpreters.contains(&info) {
+                            self.interpreters.push(info);
+                        }
+                    }
+                    continue;
+                }
+                SAMPLY_JIT_INTERPRETED_CODE => {
+                    let body = raw_jitdump_record.body.as_slice();
+                    let (Some(key), Some(code_size)) =
+                        (read_u64(&body[..]), body.get(8..).and_then(read_u64))
+                    else {
+                        continue;
+                    };
+                    // Skip the same records as samply-symbols' JitDumpIndex, so
+                    // that the relative addresses match: records without a
+                    // NUL-terminated name, and code that doesn't fit into the
+                    // u32 relative address space.
+                    let Some(name_len) = body
+                        .get(16..)
+                        .and_then(|rest| rest.iter().position(|b| *b == 0))
+                    else {
+                        continue;
+                    };
+                    let name = std::str::from_utf8(&body[16..16 + name_len]).unwrap_or("");
+                    let code_size = u32::try_from(code_size).unwrap_or(u32::MAX);
+                    let relative_address_at_start = self.cumulative_address;
+                    let Some(next_address) = self.cumulative_address.checked_add(code_size) else {
+                        continue;
+                    };
+                    self.cumulative_address = next_address;
+                    self.symbols.push(Symbol {
+                        address: relative_address_at_start,
+                        size: Some(code_size),
+                        name: name.to_owned(),
+                    });
+                    let (start_avma, end_avma) = interpreted_code_range(key, code_size.into());
+                    self.interpreted_code_starts.insert(key, start_avma);
+                    let (category, js_frame) = jit_category_manager
+                        .classify_jit_symbol_with_declarations(
+                            name,
+                            None,
+                            &mut self.declared_categories,
+                            profile,
+                        );
+                    self.lib_mapping_ops.push(
+                        raw_jitdump_record.timestamp,
+                        LibMappingOp::Add(LibMappingAdd {
+                            start_avma,
+                            end_avma,
+                            relative_address_at_start,
+                            info: LibMappingInfo::new_jit_function(
+                                self.lib_handle,
+                                category,
+                                js_frame,
+                            ),
+                        }),
+                    );
+                    continue;
+                }
+                SAMPLY_JIT_INTERPRETED_CODE_FREE => {
+                    let body = raw_jitdump_record.body.as_slice();
+                    if let Some(start_avma) = read_u64(&body[..])
+                        .and_then(|key| self.interpreted_code_starts.remove(&key))
+                    {
+                        self.lib_mapping_ops.push(
+                            raw_jitdump_record.timestamp,
+                            LibMappingOp::Remove(LibMappingRemove { start_avma }),
+                        );
+                    }
+                    continue;
+                }
+                _ => {}
+            }
             if raw_jitdump_record.record_type == SAMPLY_JIT_CATEGORY {
                 let body = raw_jitdump_record.body.as_slice();
                 if let Some(record) =
@@ -203,7 +318,12 @@ impl SingleJitDumpProcessor {
                     let end_avma = start_avma + u64::from(code_size);
 
                     let relative_address_at_start = self.cumulative_address;
-                    self.cumulative_address += code_size;
+                    // Skip code that doesn't fit into the u32 relative address
+                    // space, as samply-symbols' JitDumpIndex does.
+                    let Some(next_address) = self.cumulative_address.checked_add(code_size) else {
+                        continue;
+                    };
+                    self.cumulative_address = next_address;
 
                     let symbol_name = record.function_name.as_slice();
                     let symbol_name = std::str::from_utf8(&symbol_name).unwrap_or("");

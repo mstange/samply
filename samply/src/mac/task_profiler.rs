@@ -110,6 +110,8 @@ pub struct TaskProfiler {
     unwinder: UnwinderNative<UnwindSectionBytes>,
     path_receiver: Receiver<ProcessSpecificPath>,
     jitdump_manager: JitDumpManager,
+    /// The interpreters declared by the jitdump files so far.
+    interpreters: Vec<crate::shared::interpreter::InterpreterInfo>,
     marker_file_paths: Vec<(ThreadHandle, PathBuf)>,
     unresolved_samples: UnresolvedSamples,
     lib_mapping_ops: LibMappingOpQueue,
@@ -293,6 +295,7 @@ impl TaskProfiler {
                 profile_creation_props.unlink_aux_files,
                 profile_creation_props.should_emit_jit_markers,
             ),
+            interpreters: Vec::new(),
             marker_file_paths: Vec::new(),
             lib_mapping_ops: Default::default(),
             unresolved_samples: Default::default(),
@@ -411,7 +414,8 @@ impl TaskProfiler {
                 }
             };
             // Grab a sample from the thread.
-            let stackwalker = StackwalkerRef::new(&self.unwinder, unwinder_cache);
+            let stackwalker =
+                StackwalkerRef::new(&self.unwinder, unwinder_cache, &self.interpreters);
             thread.check_thread_name(profile, self.thread_recycler.as_mut());
             let still_alive = thread.sample(
                 stackwalker,
@@ -618,6 +622,9 @@ impl TaskProfiler {
             self.jit_function_recycler.as_mut(),
             &self.timestamp_converter,
         );
+        self.interpreters.clear();
+        self.interpreters
+            .extend(self.jitdump_manager.interpreters().copied());
     }
 
     /// Called when a process has exited, before finish(). Not called if the process

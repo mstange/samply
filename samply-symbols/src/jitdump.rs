@@ -208,6 +208,22 @@ const SOURCE_POSITION_FLAG_IS_SCRIPT: u32 = 1;
 /// in the file, and duplicate fragments are ignored.
 const SAMPLY_JIT_SOURCE: JitDumpRecordType = JitDumpRecordType(u32::from_le_bytes(*b"SJsr"));
 
+/// `SAMPLY_JIT_INTERPRETED_CODE`, "SJic" in little endian. Describes code that
+/// an interpreter runs. It takes up `code_size` bytes in the relative address
+/// space, in sequence with the JIT_CODE_LOAD records, and its debug info maps
+/// bytecode offsets to source positions.
+///
+/// ```text
+/// struct SamplyJitInterpretedCodeRecord {
+///   key: u64,
+///   code_size: u64,
+///   name: char[],  // NUL-terminated
+///   // Followed by the body of a SAMPLY_JIT_CODE_DEBUG_INFO record.
+/// }
+/// ```
+const SAMPLY_JIT_INTERPRETED_CODE: JitDumpRecordType =
+    JitDumpRecordType(u32::from_le_bytes(*b"SJic"));
+
 /// `SAMPLY_JIT_CATEGORY`, "SJca" in little endian. Declares the profiler
 /// category for the JIT functions after it whose name starts with a prefix.
 /// samply's jitdump reader documents the full layout. Symbolication only needs
@@ -247,6 +263,26 @@ pub enum DeclaredJitCategory {
     Js { prefix_len: usize },
     /// The name starts with a prefix that was declared as not JS.
     NotJs,
+}
+
+impl DeclaredJitCategory {
+    /// Picks the longest of the (name prefix, is_js) declarations that `name`
+    /// starts with.
+    fn for_name(declared_prefixes: &[(Vec<u8>, bool)], name: &[u8]) -> Self {
+        declared_prefixes
+            .iter()
+            .filter(|(prefix, _)| name.starts_with(prefix))
+            .max_by_key(|(prefix, _)| prefix.len())
+            .map_or(Self::Undeclared, |(prefix, is_js)| {
+                if *is_js {
+                    Self::Js {
+                        prefix_len: prefix.len(),
+                    }
+                } else {
+                    Self::NotJs
+                }
+            })
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -675,7 +711,7 @@ impl JitDumpIndex {
 
         let mut entries = Vec::new();
         let mut relative_addresses = Vec::new();
-        let mut cumulative_address = 0;
+        let mut cumulative_address: u32 = 0;
         let mut offset_and_len_of_pending_debug_info_record = None;
         let mut offset_and_len_of_pending_samply_debug_info_record = None;
         let mut sources: HashMap<Vec<u8>, Vec<JitDumpSourceRecordRef>> = HashMap::new();
@@ -696,24 +732,22 @@ impl JitDumpIndex {
                     let samply_debug_info_offset_and_len =
                         offset_and_len_of_pending_samply_debug_info_record.take();
                     let relative_address = cumulative_address;
-                    cumulative_address += record.code_bytes.len() as u32;
-                    let name = record.function_name.as_slice();
-                    let declared_category = declared_prefixes
-                        .iter()
-                        .filter(|(prefix, _)| name.starts_with(prefix))
-                        .max_by_key(|(prefix, _)| prefix.len())
-                        .map_or(DeclaredJitCategory::Undeclared, |(prefix, is_js)| {
-                            if *is_js {
-                                DeclaredJitCategory::Js {
-                                    prefix_len: prefix.len(),
-                                }
-                            } else {
-                                DeclaredJitCategory::NotJs
-                            }
-                        });
+                    // Skip code that doesn't fit into the u32 relative address
+                    // space. samply's stack conversion skips the same records.
+                    let Some(next_address) =
+                        cumulative_address.checked_add(record.code_bytes.len() as u32)
+                    else {
+                        continue;
+                    };
+                    cumulative_address = next_address;
+                    let declared_category = DeclaredJitCategory::for_name(
+                        &declared_prefixes,
+                        &record.function_name.as_slice(),
+                    );
 
                     entries.push(JitDumpIndexEntry {
-                        code_load_record_offset: raw_record.start_offset,
+                        name_offset: raw_record.start_offset
+                            + JitCodeLoadRecord::NAME_OFFSET_FROM_RECORD_START as u64,
                         code_bytes_offset: raw_record.start_offset
                             + record.code_bytes_offset_from_record_header_start() as u64,
                         name_len: record.function_name.len() as u32,
@@ -737,8 +771,57 @@ impl JitDumpIndex {
                     if !reader.skip_next_record()? {
                         break;
                     }
-                    offset_and_len_of_pending_samply_debug_info_record =
-                        Some((offset, record_header.total_size));
+                    offset_and_len_of_pending_samply_debug_info_record = Some((
+                        offset + JitDumpRecordHeader::SIZE as u64,
+                        record_header.total_size - JitDumpRecordHeader::SIZE as u32,
+                    ));
+                }
+                SAMPLY_JIT_INTERPRETED_CODE => {
+                    let Some(raw_record) = reader.next_record()? else {
+                        break;
+                    };
+                    let body = raw_record.body.as_slice();
+                    let read_u64 = |b: &[u8]| -> Option<u64> {
+                        let bytes: [u8; 8] = b.get(..8)?.try_into().ok()?;
+                        Some(match endian {
+                            Endianness::LittleEndian => u64::from_le_bytes(bytes),
+                            Endianness::BigEndian => u64::from_be_bytes(bytes),
+                        })
+                    };
+                    let Some(code_size) = body.get(8..).and_then(read_u64) else {
+                        continue;
+                    };
+                    let Some(name_len) = body
+                        .get(16..)
+                        .and_then(|rest| rest.iter().position(|b| *b == 0))
+                    else {
+                        continue;
+                    };
+                    let declared_category =
+                        DeclaredJitCategory::for_name(&declared_prefixes, &body[16..16 + name_len]);
+                    let body_offset = raw_record.start_offset + JitDumpRecordHeader::SIZE as u64;
+                    let name_offset = body_offset + 16;
+                    let debug_info_offset = name_offset + name_len as u64 + 1;
+                    let debug_info_len = (body_offset + body.len()) - debug_info_offset;
+                    let code_size = u32::try_from(code_size).unwrap_or(u32::MAX);
+                    let relative_address = cumulative_address;
+                    let Some(next_address) = cumulative_address.checked_add(code_size) else {
+                        continue;
+                    };
+                    cumulative_address = next_address;
+                    entries.push(JitDumpIndexEntry {
+                        name_offset,
+                        code_bytes_offset: body_offset,
+                        name_len: name_len as u32,
+                        code_debug_info_record_offset_and_len: None,
+                        samply_debug_info_offset_and_len: Some((
+                            debug_info_offset,
+                            debug_info_len as u32,
+                        )),
+                        code_bytes_len: code_size.into(),
+                        declared_category,
+                    });
+                    relative_addresses.push(relative_address);
                 }
                 SAMPLY_JIT_CATEGORY => {
                     let Some(raw_record) = reader.next_record()? else {
@@ -825,12 +908,13 @@ impl JitDumpIndex {
 
 #[derive(Debug, Clone)]
 pub struct JitDumpIndexEntry {
-    pub code_load_record_offset: u64,
+    /// The file offset of the function name.
+    pub name_offset: u64,
     pub code_bytes_offset: u64,
     pub name_len: u32,
     pub code_debug_info_record_offset_and_len: Option<(u64, u32)>,
-    /// The file offset and length of the SAMPLY_JIT_CODE_DEBUG_INFO record,
-    /// including the record header.
+    /// The file offset and length of the SAMPLY_JIT_CODE_DEBUG_INFO body,
+    /// without the record header.
     pub samply_debug_info_offset_and_len: Option<(u64, u32)>,
     pub code_bytes_len: u64,
     /// What the SAMPLY_JIT_CATEGORY records before this function declared
@@ -984,11 +1068,8 @@ impl<'a, T: FileContents> JitDumpSymbolMapCacheInner<'a, T> {
             Entry::Occupied(entry) => *entry.get(),
             Entry::Vacant(entry) => {
                 let desc = &self.index.entries[entry_index];
-                let load_record_start = desc.code_load_record_offset;
-                let name_start =
-                    load_record_start + JitCodeLoadRecord::NAME_OFFSET_FROM_RECORD_START as u64;
                 let name_len = desc.name_len as u64;
-                let name = self.data.read_bytes_at(name_start, name_len).ok()?;
+                let name = self.data.read_bytes_at(desc.name_offset, name_len).ok()?;
                 entry.insert(name)
             }
         };
@@ -1007,8 +1088,7 @@ impl<'a, T: FileContents> JitDumpSymbolMapCacheInner<'a, T> {
                 .data
                 .read_bytes_at(record_start, record_len.into())
                 .ok()?;
-            let mut record_data = RawData::Single(record_data);
-            record_data.skip(JitDumpRecordHeader::SIZE).ok()?;
+            let record_data = RawData::Single(record_data);
             let record =
                 SamplyJitCodeDebugInfoRecord::parse(self.index.endian, record_data).ok()?;
             JitDumpDebugInfoEnum::Samply(record)
@@ -1584,6 +1664,31 @@ mod jit_tier_frame_tests {
         // "JSC-" prefix as not JS, and declared prefixes win.
         let file = jitdump_with_declarations(&[(0, "JSC-")], "JSC-DFG: outer#abc");
         assert_eq!(frames_of(file, false), None);
+    }
+
+    #[test]
+    fn code_beyond_the_u32_address_space_is_skipped() {
+        let mut file = Vec::new();
+        u32s(&mut file, &[0x4A695444, 1, 40, 183, 0, 1234]);
+        u64s(&mut file, &[0, 0]);
+        // SAMPLY_JIT_INTERPRETED_CODE: key, code_size, name. It takes up the
+        // whole u32 address space, so the code load after it doesn't fit.
+        let mut interpreted = Vec::new();
+        u64s(&mut interpreted, &[0x1000, 0xffff_ffff]);
+        interpreted.extend_from_slice(b"f\0");
+        record(&mut file, u32::from_le_bytes(*b"SJic"), &interpreted);
+        let mut code_load = Vec::new();
+        u32s(&mut code_load, &[1234, 1234]);
+        u64s(&mut code_load, &[0x1000, 0x1000, 16, 0]);
+        code_load.extend_from_slice(b"g\0");
+        code_load.extend_from_slice(&[0; 16]);
+        record(&mut file, 0, &code_load);
+
+        let reader =
+            linux_perf_data::jitdump::JitDumpReader::new(std::io::Cursor::new(file)).unwrap();
+        let index = super::JitDumpIndex::from_reader(reader).unwrap();
+        assert_eq!(index.relative_addresses, [0]);
+        assert_eq!(index.entries[0].code_bytes_len, 0xffff_ffff);
     }
 
     #[test]

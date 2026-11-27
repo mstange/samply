@@ -6,6 +6,7 @@ use fxprof_processed_profile::{
     SubcategoryHandle,
 };
 
+use super::interpreter::is_interpreted_frame_address;
 use super::jit_category_manager::{JsFrame, JsName};
 use super::lib_mappings::{AndroidArtInfo, JitSymbolInfo, LibMappingsHierarchy};
 use super::types::{StackFrame, StackMode};
@@ -108,7 +109,21 @@ impl<I: Iterator<Item = FirstPassFrameInfo>> Iterator for SecondPassIter<'_, I> 
             mode,
             lookup_address,
             from_ip,
-        } = self.inner.next()?;
+        } = loop {
+            let frame = self.inner.next()?;
+            // Synthetic frames for interpreted code are only useful if a jitdump
+            // record describes the code.
+            if frame.mode == StackMode::User
+                && is_interpreted_frame_address(frame.lookup_address)
+                && self
+                    .lib_mappings
+                    .convert_address(frame.lookup_address)
+                    .is_none()
+            {
+                continue;
+            }
+            break frame;
+        };
         let (location, category, js_frame, art_info, symbol) = match mode {
             StackMode::User => match self.lib_mappings.convert_address(lookup_address) {
                 Some((relative_lookup_address, info)) => {

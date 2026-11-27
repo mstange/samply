@@ -1,3 +1,4 @@
+use crate::shared::interpreter::{interpreted_frame_address, InterpreterInfo};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::mem::MaybeUninit;
@@ -390,7 +391,7 @@ pub struct task_dyld_info {
 #[cfg(target_arch = "x86_64")]
 fn get_unwinding_registers(
     thread_act: mach_port_t,
-) -> kernel_error::Result<(u64, UnwindRegsX86_64)> {
+) -> kernel_error::Result<(u64, UnwindRegsX86_64, LeafRegisters)> {
     let mut state: x86_thread_state64_t = unsafe { mem::zeroed() };
     let mut count = x86_thread_state64_t::count();
     unsafe {
@@ -402,9 +403,31 @@ fn get_unwinding_registers(
         )
     }
     .into_result()?;
+    // In DWARF register number order: rax, rdx, rcx, rbx, rsi, rdi, rbp, rsp,
+    // r8 to r15, rip.
+    let leaf_registers = vec![
+        state.__rax,
+        state.__rdx,
+        state.__rcx,
+        state.__rbx,
+        state.__rsi,
+        state.__rdi,
+        state.__rbp,
+        state.__rsp,
+        state.__r8,
+        state.__r9,
+        state.__r10,
+        state.__r11,
+        state.__r12,
+        state.__r13,
+        state.__r14,
+        state.__r15,
+        state.__rip,
+    ];
     Ok((
         state.__rip,
         UnwindRegsX86_64::new(state.__rip, state.__rsp, state.__rbp),
+        LeafRegisters(leaf_registers),
     ))
 }
 
@@ -479,10 +502,20 @@ fn get_virtual_address_size() -> Option<u32> {
 #[cfg(target_arch = "aarch64")]
 static PTR_AUTH_MASK: OnceLock<PtrAuthMask> = OnceLock::new();
 
+/// The general purpose registers of the sampled thread, by DWARF register number.
+#[derive(Debug, Clone, Default)]
+pub struct LeafRegisters(Vec<u64>);
+
+impl LeafRegisters {
+    pub fn get(&self, dwarf_register: u16) -> Option<u64> {
+        self.0.get(usize::from(dwarf_register)).copied()
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 fn get_unwinding_registers(
     thread_act: mach_port_t,
-) -> kernel_error::Result<(u64, UnwindRegsAarch64)> {
+) -> kernel_error::Result<(u64, UnwindRegsAarch64, LeafRegisters)> {
     let mut state: arm_thread_state64_t = unsafe { mem::zeroed() };
     let mut count = arm_thread_state64_t::count();
     unsafe {
@@ -499,9 +532,13 @@ fn get_unwinding_registers(
         let mask_bits = 64 - addr_bits;
         PtrAuthMask(u64::MAX >> mask_bits)
     });
+    // DWARF numbers 0-28 are x0-x28, 29 is fp, 30 is lr, 31 is sp.
+    let mut leaf_registers = state.__x.to_vec();
+    leaf_registers.extend([state.__fp, state.__lr, state.__sp]);
     Ok((
         mask.strip_ptr_auth(state.__pc),
         UnwindRegsAarch64::new_with_ptr_auth_mask(mask, state.__lr, state.__sp, state.__fp),
+        LeafRegisters(leaf_registers),
     ))
 }
 
@@ -518,14 +555,20 @@ fn with_suspended_thread<R>(
 pub struct StackwalkerRef<'a> {
     unwinder: &'a framehop::UnwinderNative<UnwindSectionBytes>,
     cache: &'a mut framehop::CacheNative<framehop::MayAllocateDuringUnwind>,
+    interpreters: &'a [InterpreterInfo],
 }
 
 impl<'a> StackwalkerRef<'a> {
     pub fn new(
         unwinder: &'a framehop::UnwinderNative<UnwindSectionBytes>,
         cache: &'a mut framehop::CacheNative<framehop::MayAllocateDuringUnwind>,
+        interpreters: &'a [InterpreterInfo],
     ) -> Self {
-        Self { unwinder, cache }
+        Self {
+            unwinder,
+            cache,
+            interpreters,
+        }
     }
 }
 
@@ -543,15 +586,17 @@ pub fn get_backtrace(
     fold_recursive_prefix: bool,
 ) -> Result<u64, SamplingError> {
     let sample_time_mono = with_suspended_thread(thread_act, || {
-        let (pc, regs) = get_unwinding_registers(thread_act).map_err(|err| match err {
-            KernelError::InvalidArgument
-            | KernelError::MachSendInvalidDest
-            | KernelError::Terminated => {
-                SamplingError::ThreadTerminated("thread_get_state in get_unwinding_registers", err)
-            }
-            err => SamplingError::Ignorable("thread_get_state in get_unwinding_registers", err),
-        })?;
-        do_stackwalk(stackwalker, pc, regs, memory, frames);
+        let (pc, regs, leaf_registers) =
+            get_unwinding_registers(thread_act).map_err(|err| match err {
+                KernelError::InvalidArgument
+                | KernelError::MachSendInvalidDest
+                | KernelError::Terminated => SamplingError::ThreadTerminated(
+                    "thread_get_state in get_unwinding_registers",
+                    err,
+                ),
+                err => SamplingError::Ignorable("thread_get_state in get_unwinding_registers", err),
+            })?;
+        do_stackwalk(stackwalker, pc, regs, &leaf_registers, memory, frames);
         Ok(super::time::get_monotonic_timestamp())
     })
     .unwrap_or_else(|err| match err {
@@ -580,10 +625,14 @@ pub fn get_backtrace(
 /// `frames` must be empty initially.
 ///
 /// On return, `frames` will have the stack frames from callee-most to root-most.
+///
+/// For frames of a declared interpreter, an extra frame at a synthetic address is
+/// added as the caller of the interpreter frame; see [`crate::shared::interpreter`].
 fn do_stackwalk(
     stackwalker: StackwalkerRef,
     pc: u64,
-    regs: UnwindRegsNative,
+    mut regs: UnwindRegsNative,
+    leaf_registers: &LeafRegisters,
     memory: &mut ForeignMemory,
     frames: &mut Vec<FrameAddress>,
 ) {
@@ -597,16 +646,108 @@ fn do_stackwalk(
 
     // println!("begin unwinding for pc 0x{:x} with regs {:?}", pc, regs);
 
-    let mut iter = stackwalker
-        .unwinder
-        .iter_frames(pc, regs, stackwalker.cache, &mut read_stack);
-    while let Ok(Some(address)) = iter.next() {
+    let mut address = FrameAddress::InstructionPointer(pc);
+    // The frame pointer of the last interpreter frame that got a synthetic frame.
+    let mut last_interpreted_frame_pointer = None;
+    loop {
         frames.push(address);
-
         if frames.len() >= 10000 {
             break;
         }
+
+        let interpreted_frame = interpreted_frame_for(
+            stackwalker.interpreters,
+            address,
+            &regs,
+            leaf_registers,
+            &mut read_stack,
+        );
+
+        let next = stackwalker.unwinder.unwind_frame(
+            address,
+            &mut regs,
+            stackwalker.cache,
+            &mut read_stack,
+        );
+        let next_address = next.ok().flatten();
+
+        if let Some((frame_pointer, synthetic_address)) = interpreted_frame {
+            // Several machine frames can belong to the same interpreter frame, for
+            // example when the innermost frame was unwound through the link register.
+            // The first one has the most precise bytecode offset.
+            let already_added = last_interpreted_frame_pointer == Some(frame_pointer);
+            // Interpreter code that a JIT frame jumped to has the JIT frame's frame
+            // pointer, and that JIT frame already describes the function.
+            let caller_is_jit_frame_of_same_function = next_address.is_some_and(|next_address| {
+                frame_pointer_of(&regs) == frame_pointer
+                    && !stackwalker
+                        .interpreters
+                        .iter()
+                        .any(|i| i.contains(next_address.address_for_lookup()))
+            });
+            if !already_added && !caller_is_jit_frame_of_same_function {
+                frames.push(FrameAddress::InstructionPointer(synthetic_address));
+                last_interpreted_frame_pointer = Some(frame_pointer);
+            }
+        }
+
+        match next_address {
+            Some(next_address) => address = next_address,
+            None => break,
+        }
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn frame_pointer_of(regs: &UnwindRegsNative) -> u64 {
+    regs.fp()
+}
+
+#[cfg(target_arch = "x86_64")]
+fn frame_pointer_of(regs: &UnwindRegsNative) -> u64 {
+    regs.bp()
+}
+
+/// If `address` is in an interpreter, returns the frame pointer of the
+/// interpreter frame and the synthetic address for the interpreted code.
+fn interpreted_frame_for(
+    interpreters: &[InterpreterInfo],
+    address: FrameAddress,
+    regs: &UnwindRegsNative,
+    leaf_registers: &LeafRegisters,
+    read_stack: &mut impl FnMut(u64) -> Result<u64, ()>,
+) -> Option<(u64, u64)> {
+    let interpreter = interpreters
+        .iter()
+        .find(|i| i.contains(address.address_for_lookup()))?;
+    let frame_pointer = frame_pointer_of(regs);
+    let mut read_value = |offset: i32, size: u32| -> Option<u64> {
+        let addr = frame_pointer.checked_add_signed(offset.into())?;
+        let word_addr = addr & !7;
+        let shift = (addr - word_addr) * 8;
+        if shift + u64::from(size) * 8 > 64 {
+            return None;
+        }
+        let word = read_stack(word_addr).ok()? >> shift;
+        Some(if size >= 8 {
+            word
+        } else {
+            word & ((1 << (size * 8)) - 1)
+        })
+    };
+    let key = read_value(interpreter.key_offset_from_fp, interpreter.key_size)?;
+    if key == 0 {
+        return None;
+    }
+    let leaf_pc = match (address, interpreter.leaf_pc_register) {
+        (FrameAddress::InstructionPointer(_), Some(register)) => leaf_registers.get(register),
+        _ => None,
+    };
+    let pc = match leaf_pc {
+        Some(pc) => pc,
+        None => read_value(interpreter.pc_offset_from_fp, interpreter.pc_size)?,
+    };
+    Some((frame_pointer, interpreted_frame_address(key, pc)))
 }
 
 #[derive(Debug)]
