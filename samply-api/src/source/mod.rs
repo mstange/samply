@@ -110,6 +110,15 @@ impl<FT: FileTypes> SourceApiQueryState<FT> {
             return;
         };
         let source_file_path_raw = source_file_path.raw_path().to_owned();
+        if let Some(source) = symbol_map.embedded_source_file(&source_file_path_raw) {
+            self.state = SourceState::Done(Ok(response_json::Response {
+                symbols_last_modified: None,
+                source_last_modified: None,
+                file: request.file,
+                source,
+            }));
+            return;
+        }
         self.state = SourceState::AwaitingSourceFile {
             requested_file: request.file,
             debug_file_location,

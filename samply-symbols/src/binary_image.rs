@@ -99,7 +99,7 @@ enum BinaryImageInner<F: FileContents + 'static> {
     Normal(FileContentsWrapper<F>, FileKind),
     MemberOfFatArchive(MachOFatArchiveMemberData<F>, FileKind),
     MemberOfDyldSharedCache(DyldCacheFileData<F>),
-    JitDump(FileContentsWrapper<F>, JitDumpIndex),
+    JitDump(FileContentsWrapper<F>, Box<JitDumpIndex>),
 }
 
 impl<F: FileContents> BinaryImageInner<F> {
@@ -500,7 +500,7 @@ fn build_binary_image<FT: FileTypes>(
             let cursor = FileContentsCursor::new(&file_contents);
             let reader = JitDumpReader::new(cursor)?;
             let index = JitDumpIndex::from_reader(reader).map_err(Error::JitDumpFileReading)?;
-            let inner = BinaryImageInner::JitDump(file_contents, index);
+            let inner = BinaryImageInner::JitDump(file_contents, Box::new(index));
             return BinaryImage::new(inner, name, path);
         }
         Err(_) => {

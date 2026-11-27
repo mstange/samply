@@ -39,6 +39,13 @@ pub trait SymbolMapTrait {
     fn resolve_source_file_path(&self, handle: SourceFilePathHandle) -> SourceFilePath<'_>;
 
     fn set_access_pattern_hint(&self, _hint: AccessPatternHint) {}
+
+    /// Returns the contents of a source file which is embedded in the symbol
+    /// file itself, for example in a jitdump file. `path` is the raw path from
+    /// a [`FrameDebugInfo`](crate::FrameDebugInfo)'s file.
+    fn embedded_source_file(&self, _path: &str) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -187,6 +194,11 @@ impl<FT: FileTypes> SymbolMap<FT> {
     pub fn set_access_pattern_hint(&self, hint: AccessPatternHint) {
         self.inner().set_access_pattern_hint(hint);
     }
+
+    /// See [`SymbolMapTrait::embedded_source_file`].
+    pub fn embedded_source_file(&self, path: &str) -> Option<String> {
+        self.inner().embedded_source_file(path)
+    }
 }
 
 impl<FT: FileTypes> SymbolMapTrait for SymbolMap<FT> {
@@ -220,6 +232,10 @@ impl<FT: FileTypes> SymbolMapTrait for SymbolMap<FT> {
 
     fn set_access_pattern_hint(&self, hint: AccessPatternHint) {
         self.set_access_pattern_hint(hint);
+    }
+
+    fn embedded_source_file(&self, path: &str) -> Option<String> {
+        self.embedded_source_file(path)
     }
 }
 

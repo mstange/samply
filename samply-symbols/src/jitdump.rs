@@ -183,6 +183,127 @@ const SAMPLY_JIT_CODE_DEBUG_INFO: JitDumpRecordType =
 /// example a JS function.
 const SOURCE_POSITION_FLAG_IS_SCRIPT: u32 = 1;
 
+/// `SAMPLY_JIT_SOURCE`, "SJsr" in little endian. Embeds the contents of a source
+/// file, or of a fragment of one, so that the profiler can show the source of
+/// JIT functions without access to the original files.
+///
+/// ```text
+/// struct SamplyJitSourceRecord {
+///   /// The 1-based line and column at which `content` starts within the file.
+///   /// A record for a whole file uses 1 and 1.
+///   start_line: u32,
+///   start_column: u32,
+///   /// The size of `content` in bytes.
+///   content_size: u64,
+///   /// NUL-terminated UTF-8. The same string that SAMPLY_JIT_CODE_DEBUG_INFO
+///   /// records use as the file of a source position.
+///   path: char[],
+///   /// UTF-8, not NUL-terminated.
+///   content: u8[content_size],
+/// }
+/// ```
+///
+/// Several records with the same path are fragments of the same file, for
+/// example the inline scripts of an HTML document. Records may appear anywhere
+/// in the file, and duplicate fragments are ignored.
+const SAMPLY_JIT_SOURCE: JitDumpRecordType = JitDumpRecordType(u32::from_le_bytes(*b"SJsr"));
+
+#[derive(Debug, Clone, Copy)]
+pub struct JitDumpSourceRecordRef {
+    pub record_offset: u64,
+    pub record_len: u32,
+}
+
+struct SamplyJitSourceRecord<'a> {
+    start_line: u32,
+    start_column: u32,
+    path: RawData<'a>,
+    content: RawData<'a>,
+}
+
+impl<'a> SamplyJitSourceRecord<'a> {
+    fn parse(endian: Endianness, data: RawData<'a>) -> Result<Self, std::io::Error> {
+        match endian {
+            Endianness::LittleEndian => Self::parse_impl::<LittleEndian>(data),
+            Endianness::BigEndian => Self::parse_impl::<BigEndian>(data),
+        }
+    }
+
+    fn parse_impl<O: ByteOrder>(data: RawData<'a>) -> Result<Self, std::io::Error> {
+        let mut cur = data;
+        let start_line = cur.read_u32::<O>()?;
+        let start_column = cur.read_u32::<O>()?;
+        let content_size = usize::try_from(cur.read_u64::<O>()?)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let path = cur.read_string().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Couldn't find NUL byte for the path in SAMPLY_JIT_SOURCE record",
+            )
+        })?;
+        let content = cur.split_off_prefix(content_size)?;
+        Ok(Self {
+            start_line,
+            start_column,
+            path,
+            content,
+        })
+    }
+}
+
+/// Reads the path of a SAMPLY_JIT_SOURCE record, without the content.
+fn read_source_record_path(endian: Endianness, data: &[u8]) -> Option<Vec<u8>> {
+    let record = SamplyJitSourceRecord::parse(endian, RawData::Single(data)).ok()?;
+    Some(record.path.as_slice().into_owned())
+}
+
+/// The most padding [`assemble_source_fragments`] adds in total. Fragments
+/// that would need more are skipped, so that a fragment claiming to start at a
+/// huge line or column can't make us allocate gigabytes of whitespace.
+const MAX_SOURCE_FRAGMENT_PADDING: u64 = 16 * 1024 * 1024;
+
+/// Places source fragments at their start positions. Gaps become newlines and
+/// spaces, so that line and column numbers within the fragments stay valid.
+fn assemble_source_fragments(mut fragments: Vec<(u32, u32, String)>) -> String {
+    fragments.sort_by_key(|(line, column, _)| (*line, *column));
+    fragments.dedup();
+    let mut result = String::new();
+    let mut padding_budget = MAX_SOURCE_FRAGMENT_PADDING;
+    // u64, so that counting the lines of a fragment that starts near u32::MAX
+    // can't overflow.
+    let (mut line, mut column) = (1u64, 1u64);
+    for (start_line, start_column, content) in fragments {
+        let start_line = u64::from(start_line.max(1));
+        let start_column = u64::from(start_column.max(1));
+        if (start_line, start_column) < (line, column) {
+            // Overlaps the previous fragment.
+            continue;
+        }
+        let (newlines, spaces) = if start_line > line {
+            (start_line - line, start_column - 1)
+        } else {
+            (0, start_column - column)
+        };
+        let Some(remaining_budget) = padding_budget.checked_sub(newlines + spaces) else {
+            continue;
+        };
+        padding_budget = remaining_budget;
+        result.extend(std::iter::repeat('\n').take(newlines as usize));
+        result.extend(std::iter::repeat(' ').take(spaces as usize));
+        (line, column) = (start_line, start_column);
+        for c in content.chars() {
+            if c == '\n' {
+                line += 1;
+                column = 1;
+            } else {
+                column += 1;
+            }
+        }
+        result.push_str(&content);
+    }
+    result
+}
+
 #[derive(Debug)]
 struct SamplyJitCodeDebugInfoRecord<'a> {
     #[allow(unused)]
@@ -497,6 +618,8 @@ pub struct JitDumpIndex {
     pub entries: Vec<JitDumpIndexEntry>,
     pub relative_addresses: Vec<u32>,
     pub debug_id: DebugId,
+    /// SAMPLY_JIT_SOURCE records, keyed by path.
+    pub sources: HashMap<Vec<u8>, Vec<JitDumpSourceRecordRef>>,
 }
 
 impl JitDumpIndex {
@@ -514,6 +637,7 @@ impl JitDumpIndex {
         let mut cumulative_address = 0;
         let mut offset_and_len_of_pending_debug_info_record = None;
         let mut offset_and_len_of_pending_samply_debug_info_record = None;
+        let mut sources: HashMap<Vec<u8>, Vec<JitDumpSourceRecordRef>> = HashMap::new();
         while let Some(record_header) = reader.next_record_header()? {
             match record_header.record_type {
                 JitDumpRecordType::JIT_CODE_LOAD => {
@@ -559,6 +683,21 @@ impl JitDumpIndex {
                     offset_and_len_of_pending_samply_debug_info_record =
                         Some((offset, record_header.total_size));
                 }
+                SAMPLY_JIT_SOURCE => {
+                    let Some(raw_record) = reader.next_record()? else {
+                        break;
+                    };
+                    let body = raw_record.body.as_slice();
+                    if let Some(path) = read_source_record_path(endian, &body) {
+                        sources
+                            .entry(path)
+                            .or_default()
+                            .push(JitDumpSourceRecordRef {
+                                record_offset: raw_record.start_offset,
+                                record_len: record_header.total_size,
+                            });
+                    }
+                }
                 _ => {
                     // Skip other record types.
                     if !reader.skip_next_record()? {
@@ -572,6 +711,7 @@ impl JitDumpIndex {
             entries,
             relative_addresses,
             debug_id,
+            sources,
         })
     }
 
@@ -988,6 +1128,25 @@ fn some_if_nonzero(x: u32) -> Option<u32> {
     }
 }
 
+impl<T: FileContents> JitDumpSymbolMapInner<'_, T> {
+    fn read_source_fragment(
+        &self,
+        source_ref: &JitDumpSourceRecordRef,
+    ) -> Option<(u32, u32, String)> {
+        let cache = self.cache.lock().unwrap();
+        let record_data = cache
+            .inner
+            .data
+            .read_bytes_at(source_ref.record_offset, source_ref.record_len.into())
+            .ok()?;
+        let mut record_data = RawData::Single(record_data);
+        record_data.skip(JitDumpRecordHeader::SIZE).ok()?;
+        let record = SamplyJitSourceRecord::parse(self.index.endian, record_data).ok()?;
+        let content = String::from_utf8_lossy(&record.content.as_slice()).into_owned();
+        Some((record.start_line, record.start_column, content))
+    }
+}
+
 impl<T: FileContents> SymbolMapTrait for JitDumpSymbolMapInner<'_, T> {
     fn debug_id(&self) -> debugid::DebugId {
         self.index.debug_id
@@ -1050,6 +1209,57 @@ impl<T: FileContents> SymbolMapTrait for JitDumpSymbolMapInner<'_, T> {
             .0
             .resolve(handle.into());
         SourceFilePath::RawPath(s.expect("unknown handle?"))
+    }
+
+    fn embedded_source_file(&self, path: &str) -> Option<String> {
+        let source_refs = self.index.sources.get(path.as_bytes())?;
+        let fragments: Vec<_> = source_refs
+            .iter()
+            .filter_map(|source_ref| self.read_source_fragment(source_ref))
+            .collect();
+        if fragments.is_empty() {
+            return None;
+        }
+        Some(assemble_source_fragments(fragments))
+    }
+}
+
+#[cfg(test)]
+mod source_fragment_tests {
+    use super::assemble_source_fragments;
+
+    #[test]
+    fn whole_file() {
+        let s = assemble_source_fragments(vec![(1, 1, "a\nb".to_string())]);
+        assert_eq!(s, "a\nb");
+    }
+
+    #[test]
+    fn inline_scripts_keep_their_positions() {
+        let s = assemble_source_fragments(vec![
+            (4, 9, "f();\ng();".to_string()),
+            (2, 3, "x".to_string()),
+            (2, 3, "x".to_string()),
+        ]);
+        assert_eq!(s, "\n  x\n\n        f();\ng();");
+        let lines: Vec<_> = s.split('\n').collect();
+        assert_eq!(&lines[3][8..], "f();");
+    }
+
+    #[test]
+    fn overlapping_fragments_are_skipped() {
+        let s = assemble_source_fragments(vec![(1, 1, "abc".to_string()), (1, 2, "z".to_string())]);
+        assert_eq!(s, "abc");
+    }
+
+    #[test]
+    fn fragments_at_huge_positions_are_skipped() {
+        let s = assemble_source_fragments(vec![
+            (1, 1, "a".to_string()),
+            (u32::MAX, 1, "b\nc".to_string()),
+            (2, u32::MAX, "d".to_string()),
+        ]);
+        assert_eq!(s, "a");
     }
 }
 
