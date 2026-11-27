@@ -71,6 +71,113 @@ pub enum JsName {
     },
 }
 
+/// Maps a color name as used in the profile format ("blue", "darkgray", ...)
+/// to a [`CategoryColor`]. Unknown names become gray.
+pub fn category_color_from_name(name: &str) -> CategoryColor {
+    match name {
+        "transparent" => CategoryColor::Transparent,
+        "lightblue" => CategoryColor::LightBlue,
+        "red" => CategoryColor::Red,
+        "lightred" => CategoryColor::LightRed,
+        "orange" => CategoryColor::Orange,
+        "blue" => CategoryColor::Blue,
+        "green" => CategoryColor::Green,
+        "purple" => CategoryColor::Purple,
+        "yellow" => CategoryColor::Yellow,
+        "brown" => CategoryColor::Brown,
+        "magenta" => CategoryColor::Magenta,
+        "lightgreen" => CategoryColor::LightGreen,
+        "darkgray" | "darkgrey" => CategoryColor::DarkGray,
+        _ => CategoryColor::Gray,
+    }
+}
+
+/// A category that the JIT declared itself, for example with a
+/// SAMPLY_JIT_CATEGORY jitdump record. It applies to JIT functions whose
+/// name starts with `name_prefix`.
+#[derive(Debug, Clone)]
+struct DeclaredJitCategory {
+    name_prefix: String,
+    category_name: String,
+    subcategory_name: Option<String>,
+    color: CategoryColor,
+    is_js: bool,
+    handle: Option<SubcategoryHandle>,
+}
+
+impl DeclaredJitCategory {
+    fn get(&mut self, profile: &mut Profile) -> SubcategoryHandle {
+        if let Some(handle) = self.handle {
+            return handle;
+        }
+        let category = profile.handle_for_category(Category(&self.category_name, self.color));
+        let handle = match &self.subcategory_name {
+            Some(subcategory_name) => profile.handle_for_subcategory(category, subcategory_name),
+            None => category.into(),
+        };
+        *self.handle.insert(handle)
+    }
+}
+
+/// The categories that one jitdump file declared with SAMPLY_JIT_CATEGORY
+/// records. They only apply to the JIT functions of that file.
+#[derive(Debug, Clone, Default)]
+pub struct DeclaredJitCategories(Vec<DeclaredJitCategory>);
+
+impl DeclaredJitCategories {
+    /// Declare a category for JIT functions whose name starts with `name_prefix`.
+    /// Declared categories take precedence over the built-in prefix table, and
+    /// the longest matching prefix wins. If `is_js` is true, the rest of the
+    /// name is the name of the JS function that the code belongs to. A later
+    /// declaration for the same prefix replaces the earlier one.
+    pub fn declare(
+        &mut self,
+        name_prefix: &str,
+        category_name: &str,
+        subcategory_name: Option<&str>,
+        color: CategoryColor,
+        is_js: bool,
+    ) {
+        let declared = DeclaredJitCategory {
+            name_prefix: name_prefix.to_owned(),
+            category_name: category_name.to_owned(),
+            subcategory_name: subcategory_name.map(ToOwned::to_owned),
+            color,
+            is_js,
+            handle: None,
+        };
+        match self.0.iter_mut().find(|c| c.name_prefix == name_prefix) {
+            Some(existing) => *existing = declared,
+            None => self.0.push(declared),
+        }
+    }
+
+    /// Classify `name` by the longest declared prefix it starts with. Returns
+    /// `None` if no declared prefix matches.
+    fn classify(
+        &mut self,
+        name: &str,
+        script_source: Option<JsScriptSource<'_>>,
+        profile: &mut Profile,
+    ) -> Option<(SubcategoryHandle, Option<JsFrame>)> {
+        let declared = self
+            .0
+            .iter_mut()
+            .filter(|c| name.starts_with(c.name_prefix.as_str()))
+            .max_by_key(|c| c.name_prefix.len())?;
+        let subcategory = declared.get(profile);
+        let js_frame = declared.is_js.then(|| {
+            let js_name = &name[declared.name_prefix.len()..];
+            JsFrame::RegularInAdditionToNativeFrame(JitCategoryManager::handle_for_js_name(
+                profile,
+                js_name,
+                script_source,
+            ))
+        });
+        Some((subcategory, js_frame))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct JitCategoryManager {
     categories: Vec<LazilyCreatedCategory>,
@@ -271,6 +378,22 @@ impl JitCategoryManager {
         }
     }
 
+    /// Like [`classify_jit_symbol`](Self::classify_jit_symbol), but the
+    /// categories declared by the function's jitdump file take precedence over
+    /// the built-in prefix table.
+    pub fn classify_jit_symbol_with_declarations(
+        &mut self,
+        name: &str,
+        script_source: Option<JsScriptSource<'_>>,
+        declared: &mut DeclaredJitCategories,
+        profile: &mut Profile,
+    ) -> (SubcategoryHandle, Option<JsFrame>) {
+        match declared.classify(name, script_source, profile) {
+            Some(result) => result,
+            None => self.classify_jit_symbol(name, script_source, profile),
+        }
+    }
+
     #[allow(dead_code)]
     pub fn default_category(&mut self, profile: &mut Profile) -> CategoryHandle {
         self.generic_jit_category.get(profile)
@@ -464,6 +587,68 @@ mod test {
             ReferenceTimestamp::from_millis_since_unix_epoch(0.0),
             SamplingInterval::from_millis(1),
         )
+    }
+
+    #[test]
+    fn declared_category_takes_precedence() {
+        let mut profile = new_profile();
+        let mut manager = JitCategoryManager::new();
+        let mut declared = DeclaredJitCategories::default();
+        declared.declare(
+            "JSC-FTL: ",
+            "JavaScript",
+            Some("FTL"),
+            CategoryColor::Green,
+            true,
+        );
+        declared.declare("JSC-", "JIT stubs", None, CategoryColor::DarkGray, false);
+        let mut classify = |name| {
+            manager.classify_jit_symbol_with_declarations(name, None, &mut declared, &mut profile)
+        };
+
+        let (ftl, js_frame) = classify("JSC-FTL: outer#BNnSqn");
+        let Some(JsFrame::RegularInAdditionToNativeFrame(JsName::NonBuiltin { name, .. })) =
+            js_frame
+        else {
+            panic!("expected a JS frame, got {js_frame:?}");
+        };
+        let expected_name = name;
+
+        let (stub, js_frame) = classify("JSC-DFGThunk: unspecified");
+        assert!(js_frame.is_none());
+        assert_ne!(ftl, stub);
+
+        // Undeclared prefixes still use the built-in table.
+        let (_, js_frame) = classify("Ion: f (a.js:1:2)");
+        assert!(js_frame.is_some());
+
+        assert_eq!(expected_name, profile.handle_for_string("outer#BNnSqn"));
+    }
+
+    #[test]
+    fn declarations_only_apply_to_their_own_file() {
+        let mut profile = new_profile();
+        let mut manager = JitCategoryManager::new();
+        let mut file_a = DeclaredJitCategories::default();
+        file_a.declare("JSC-FTL: ", "Stubs", None, CategoryColor::DarkGray, false);
+        let mut file_b = DeclaredJitCategories::default();
+
+        let (_, js_frame) = manager.classify_jit_symbol_with_declarations(
+            "JSC-FTL: outer#BNnSqn",
+            None,
+            &mut file_a,
+            &mut profile,
+        );
+        assert!(js_frame.is_none());
+
+        // File B didn't declare anything, so the built-in table applies.
+        let (_, js_frame) = manager.classify_jit_symbol_with_declarations(
+            "JSC-FTL: outer#BNnSqn",
+            None,
+            &mut file_b,
+            &mut profile,
+        );
+        assert!(js_frame.is_some());
     }
 
     /// Unwrap a regular JS function frame into its name and source location.

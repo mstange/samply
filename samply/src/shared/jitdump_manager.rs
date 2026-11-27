@@ -5,8 +5,11 @@ use fxprof_processed_profile::{
     LibraryHandle, MarkerTiming, Profile, Symbol, SymbolTable, ThreadHandle,
 };
 use linux_perf_data::jitdump::{JitDumpReader, JitDumpRecord, JitDumpRecordType};
+use linux_perf_data::Endianness;
 
-use super::jit_category_manager::JitCategoryManager;
+use super::jit_category_manager::{
+    category_color_from_name, DeclaredJitCategories, JitCategoryManager,
+};
 use super::jit_function_add_marker::JitFunctionAddMarker;
 use super::jit_function_recycler::JitFunctionRecycler;
 use super::lib_mappings::{
@@ -122,6 +125,9 @@ struct SingleJitDumpProcessor {
     /// relative address is the sum of the `code_size`s of all the `JIT_CODE_LOAD`
     /// entries that came before it in the file.
     cumulative_address: u32,
+
+    /// The categories this file declared with SAMPLY_JIT_CATEGORY records.
+    declared_categories: DeclaredJitCategories,
 }
 
 impl SingleJitDumpProcessor {
@@ -137,6 +143,7 @@ impl SingleJitDumpProcessor {
             symbols: Default::default(),
             thread_handle,
             cumulative_address: 0,
+            declared_categories: DeclaredJitCategories::default(),
         }
     }
 
@@ -154,6 +161,7 @@ impl SingleJitDumpProcessor {
         while let Ok(Some(next_record_header)) = reader.next_record_header() {
             match next_record_header.record_type {
                 JitDumpRecordType::JIT_CODE_LOAD
+                | SAMPLY_JIT_CATEGORY
                 | JitDumpRecordType::JIT_CODE_MOVE
                 | JitDumpRecordType::JIT_CODE_UNWINDING_INFO
                 | JitDumpRecordType::JIT_CODE_CLOSE => {
@@ -173,6 +181,21 @@ impl SingleJitDumpProcessor {
             let Ok(Some(raw_jitdump_record)) = reader.next_record() else {
                 break;
             };
+            if raw_jitdump_record.record_type == SAMPLY_JIT_CATEGORY {
+                let body = raw_jitdump_record.body.as_slice();
+                if let Some(record) =
+                    SamplyJitCategoryRecord::parse(raw_jitdump_record.endian, &body)
+                {
+                    self.declared_categories.declare(
+                        record.name_prefix,
+                        record.category,
+                        (!record.subcategory.is_empty()).then_some(record.subcategory),
+                        category_color_from_name(record.color),
+                        record.flags & SamplyJitCategoryRecord::FLAG_IS_JS != 0,
+                    );
+                }
+                continue;
+            }
             match raw_jitdump_record.parse() {
                 Ok(JitDumpRecord::CodeLoad(record)) => {
                     let start_avma = record.code_addr;
@@ -213,8 +236,13 @@ impl SingleJitDumpProcessor {
                             (self.lib_handle, relative_address_at_start)
                         };
 
-                    let (category, js_frame) =
-                        jit_category_manager.classify_jit_symbol(symbol_name, None, profile);
+                    let (category, js_frame) = jit_category_manager
+                        .classify_jit_symbol_with_declarations(
+                            symbol_name,
+                            None,
+                            &mut self.declared_categories,
+                            profile,
+                        );
                     self.lib_mapping_ops.push(
                         raw_jitdump_record.timestamp,
                         LibMappingOp::Add(LibMappingAdd {
@@ -265,5 +293,57 @@ impl SingleJitDumpProcessor {
     pub fn finish(mut self, profile: &mut Profile) -> LibMappingOpQueue {
         self.close_and_commit_symbol_table(profile);
         self.lib_mapping_ops
+    }
+}
+
+/// `SAMPLY_JIT_CATEGORY`, "SJca" in little endian. Declares the profiler category
+/// for JIT functions whose name starts with a prefix. Must come before the
+/// JIT_CODE_LOAD records it applies to.
+///
+/// ```text
+/// struct SamplyJitCategoryRecord {
+///   /// Bit 0: the rest of the name after the prefix is the name of a JS
+///   /// function, and frames of this code should be treated as JS frames.
+///   flags: u32,
+///   /// NUL-terminated UTF-8 strings.
+///   name_prefix: char[],
+///   category: char[],
+///   /// Empty for no subcategory.
+///   subcategory: char[],
+///   /// A profiler color name, e.g. "blue", "green", "darkgray".
+///   color: char[],
+/// }
+/// ```
+const SAMPLY_JIT_CATEGORY: JitDumpRecordType = JitDumpRecordType(u32::from_le_bytes(*b"SJca"));
+
+struct SamplyJitCategoryRecord<'a> {
+    flags: u32,
+    name_prefix: &'a str,
+    category: &'a str,
+    subcategory: &'a str,
+    color: &'a str,
+}
+
+impl<'a> SamplyJitCategoryRecord<'a> {
+    const FLAG_IS_JS: u32 = 1;
+
+    fn parse(endian: Endianness, body: &'a [u8]) -> Option<Self> {
+        let flags_bytes: [u8; 4] = body.get(..4)?.try_into().ok()?;
+        let flags = match endian {
+            Endianness::LittleEndian => u32::from_le_bytes(flags_bytes),
+            Endianness::BigEndian => u32::from_be_bytes(flags_bytes),
+        };
+        let mut strings = body[4..].split(|b| *b == 0).map(std::str::from_utf8);
+        let name_prefix = strings.next()?.ok()?;
+        let category = strings.next()?.ok()?;
+        let subcategory = strings.next()?.ok()?;
+        let color = strings.next()?.ok()?;
+        Some(Self {
+            flags,
+            name_prefix,
+            category,
+            subcategory,
+            color,
+        })
     }
 }

@@ -208,6 +208,47 @@ const SOURCE_POSITION_FLAG_IS_SCRIPT: u32 = 1;
 /// in the file, and duplicate fragments are ignored.
 const SAMPLY_JIT_SOURCE: JitDumpRecordType = JitDumpRecordType(u32::from_le_bytes(*b"SJsr"));
 
+/// `SAMPLY_JIT_CATEGORY`, "SJca" in little endian. Declares the profiler
+/// category for the JIT functions after it whose name starts with a prefix.
+/// samply's jitdump reader documents the full layout. Symbolication only needs
+/// the flags and the prefix:
+///
+/// ```text
+/// struct SamplyJitCategoryRecord {
+///   /// Bit 0: the rest of the name after the prefix is the name of a JS function.
+///   flags: u32,
+///   /// NUL-terminated UTF-8.
+///   name_prefix: char[],
+///   ...
+/// }
+/// ```
+const SAMPLY_JIT_CATEGORY: JitDumpRecordType = JitDumpRecordType(u32::from_le_bytes(*b"SJca"));
+const SAMPLY_JIT_CATEGORY_FLAG_IS_JS: u32 = 1;
+
+/// Reads the name prefix and the is_js flag of a SAMPLY_JIT_CATEGORY record.
+fn read_category_record_prefix(endian: Endianness, data: &[u8]) -> Option<(Vec<u8>, bool)> {
+    let flags_bytes: [u8; 4] = data.get(..4)?.try_into().ok()?;
+    let flags = match endian {
+        Endianness::LittleEndian => u32::from_le_bytes(flags_bytes),
+        Endianness::BigEndian => u32::from_be_bytes(flags_bytes),
+    };
+    let rest = &data[4..];
+    let prefix = &rest[..rest.iter().position(|b| *b == 0)?];
+    Some((prefix.to_vec(), flags & SAMPLY_JIT_CATEGORY_FLAG_IS_JS != 0))
+}
+
+/// What a SAMPLY_JIT_CATEGORY declaration says about the name of a JIT function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeclaredJitCategory {
+    /// No declared prefix matches the name, so the built-in prefixes apply.
+    Undeclared,
+    /// The name starts with a prefix that was declared as JS. The rest of the
+    /// name is the JS function name.
+    Js { prefix_len: usize },
+    /// The name starts with a prefix that was declared as not JS.
+    NotJs,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct JitDumpSourceRecordRef {
     pub record_offset: u64,
@@ -638,6 +679,8 @@ impl JitDumpIndex {
         let mut offset_and_len_of_pending_debug_info_record = None;
         let mut offset_and_len_of_pending_samply_debug_info_record = None;
         let mut sources: HashMap<Vec<u8>, Vec<JitDumpSourceRecordRef>> = HashMap::new();
+        // (name prefix, is_js) from the SAMPLY_JIT_CATEGORY records so far.
+        let mut declared_prefixes: Vec<(Vec<u8>, bool)> = Vec::new();
         while let Some(record_header) = reader.next_record_header()? {
             match record_header.record_type {
                 JitDumpRecordType::JIT_CODE_LOAD => {
@@ -654,7 +697,20 @@ impl JitDumpIndex {
                         offset_and_len_of_pending_samply_debug_info_record.take();
                     let relative_address = cumulative_address;
                     cumulative_address += record.code_bytes.len() as u32;
-                    // eprintln!("JIT_CODE_LOAD at {} for function {}", raw_record.start_offset, std::str::from_utf8(&record.function_name.as_slice()).unwrap());
+                    let name = record.function_name.as_slice();
+                    let declared_category = declared_prefixes
+                        .iter()
+                        .filter(|(prefix, _)| name.starts_with(prefix))
+                        .max_by_key(|(prefix, _)| prefix.len())
+                        .map_or(DeclaredJitCategory::Undeclared, |(prefix, is_js)| {
+                            if *is_js {
+                                DeclaredJitCategory::Js {
+                                    prefix_len: prefix.len(),
+                                }
+                            } else {
+                                DeclaredJitCategory::NotJs
+                            }
+                        });
 
                     entries.push(JitDumpIndexEntry {
                         code_load_record_offset: raw_record.start_offset,
@@ -664,6 +720,7 @@ impl JitDumpIndex {
                         code_debug_info_record_offset_and_len,
                         samply_debug_info_offset_and_len,
                         code_bytes_len: record.code_bytes.len() as u64,
+                        declared_category,
                     });
                     relative_addresses.push(relative_address);
                 }
@@ -682,6 +739,20 @@ impl JitDumpIndex {
                     }
                     offset_and_len_of_pending_samply_debug_info_record =
                         Some((offset, record_header.total_size));
+                }
+                SAMPLY_JIT_CATEGORY => {
+                    let Some(raw_record) = reader.next_record()? else {
+                        break;
+                    };
+                    let body = raw_record.body.as_slice();
+                    if let Some((prefix, is_js)) = read_category_record_prefix(endian, &body) {
+                        // A later declaration for the same prefix replaces the
+                        // earlier one, as in samply's stack conversion.
+                        match declared_prefixes.iter_mut().find(|(p, _)| *p == prefix) {
+                            Some(existing) => existing.1 = is_js,
+                            None => declared_prefixes.push((prefix, is_js)),
+                        }
+                    }
                 }
                 SAMPLY_JIT_SOURCE => {
                     let Some(raw_record) = reader.next_record()? else {
@@ -762,6 +833,9 @@ pub struct JitDumpIndexEntry {
     /// including the record header.
     pub samply_debug_info_offset_and_len: Option<(u64, u32)>,
     pub code_bytes_len: u64,
+    /// What the SAMPLY_JIT_CATEGORY records before this function declared
+    /// about its name.
+    pub declared_category: DeclaredJitCategory,
 }
 
 /// If `jit_tier_frames` is true, lookups report a frame with the raw name of the
@@ -984,6 +1058,7 @@ impl<'a, T: FileContents> JitDumpSymbolMapInner<'a, T> {
             string_interner,
             index,
             &name_str,
+            self.index.entries[index].declared_category,
             offset_relative_to_symbol,
         );
         if self.jit_tier_frames {
@@ -1010,6 +1085,7 @@ impl<'a, T: FileContents> JitDumpSymbolMapInner<'a, T> {
         string_interner: &mut RawDataSymbolMapStringInterner<'a>,
         index: usize,
         name_str: &str,
+        declared_category: DeclaredJitCategory,
         offset_relative_to_symbol: u32,
     ) -> Option<FramesLookupResult> {
         let perf_debug_info = match cache.get_debug_info(index) {
@@ -1049,7 +1125,14 @@ impl<'a, T: FileContents> JitDumpSymbolMapInner<'a, T> {
             frame.column_number = column;
         }
 
-        if let Some((function_name_str, raw_filename)) = parse_js_jit_function_name(name_str) {
+        let js_function_name = match declared_category {
+            DeclaredJitCategory::Undeclared => parse_js_jit_function_name(name_str),
+            DeclaredJitCategory::Js { prefix_len } => {
+                name_str.get(prefix_len..).map(|name| (name, None))
+            }
+            DeclaredJitCategory::NotJs => None,
+        };
+        if let Some((function_name_str, raw_filename)) = js_function_name {
             has_any_frame_info = true;
             let function_name = string_interner.0.intern_owned(function_name_str);
             frame.function = Some(function_name.into());
@@ -1406,23 +1489,52 @@ mod jit_tier_frame_tests {
         file
     }
 
-    /// Returns (function name, line, is_script) for each frame, innermost first.
-    fn frames(jit_tier_frames: bool) -> Vec<(String, Option<u32>, bool)> {
-        let data = FileContentsWrapper::new(jitdump_with_inlined_function());
+    /// A jitdump file with SAMPLY_JIT_CATEGORY records for the given
+    /// (flags, name prefix) pairs, followed by one code load named `name`.
+    fn jitdump_with_declarations(declarations: &[(u32, &str)], name: &str) -> Vec<u8> {
+        let mut file = Vec::new();
+        u32s(&mut file, &[0x4A695444, 1, 40, 183, 0, 1234]);
+        u64s(&mut file, &[0, 0]);
+        for (flags, prefix) in declarations {
+            let mut category = Vec::new();
+            u32s(&mut category, &[*flags]);
+            category.extend_from_slice(format!("{prefix}\0Category\0\0blue\0").as_bytes());
+            record(&mut file, u32::from_le_bytes(*b"SJca"), &category);
+        }
+        let mut code_load = Vec::new();
+        u32s(&mut code_load, &[1234, 1234]);
+        u64s(&mut code_load, &[0x1000, 0x1000, 16, 0]);
+        code_load.extend_from_slice(name.as_bytes());
+        code_load.push(0);
+        code_load.extend_from_slice(&[0; 16]);
+        record(&mut file, 0, &code_load);
+        file
+    }
+
+    /// Returns (function name, line, is_script) for each frame, innermost
+    /// first, or `None` if the lookup has no frames.
+    fn frames_of(file: Vec<u8>, jit_tier_frames: bool) -> Option<Vec<(String, Option<u32>, bool)>> {
+        let data = FileContentsWrapper::new(file);
         let outer = JitDumpSymbolMapOuter::new(data, jit_tier_frames).unwrap();
         let symbol_map = outer.make_symbol_map();
         let symbol_map = &symbol_map.0;
         let info = symbol_map.lookup_sync(LookupAddress::Relative(4)).unwrap();
         let Some(FramesLookupResult::Available(frames)) = info.frames else {
-            panic!("no frames");
+            return None;
         };
-        frames
-            .iter()
-            .map(|f| {
-                let name = symbol_map.resolve_function_name(f.function.unwrap());
-                (name.into_owned(), f.line_number, f.is_script)
-            })
-            .collect()
+        Some(
+            frames
+                .iter()
+                .map(|f| {
+                    let name = symbol_map.resolve_function_name(f.function.unwrap());
+                    (name.into_owned(), f.line_number, f.is_script)
+                })
+                .collect(),
+        )
+    }
+
+    fn frames(jit_tier_frames: bool) -> Vec<(String, Option<u32>, bool)> {
+        frames_of(jitdump_with_inlined_function(), jit_tier_frames).expect("no frames")
     }
 
     #[test]
@@ -1447,6 +1559,40 @@ mod jit_tier_frame_tests {
                 (tier, Some(7), false),
                 ("outer".to_owned(), Some(7), true),
             ]
+        );
+    }
+
+    #[test]
+    fn declared_js_prefix_is_stripped() {
+        let file = jitdump_with_declarations(&[(1, "CustomTier: ")], "CustomTier: foo");
+        assert_eq!(
+            frames_of(file.clone(), false),
+            Some(vec![("foo".to_owned(), None, true)])
+        );
+        assert_eq!(
+            frames_of(file, true),
+            Some(vec![
+                ("CustomTier: foo".to_owned(), None, false),
+                ("foo".to_owned(), None, true),
+            ])
+        );
+    }
+
+    #[test]
+    fn declared_non_js_prefix_overrides_builtin_prefix() {
+        // "JSC-DFG: " is a built-in JS prefix, but this file declared its own
+        // "JSC-" prefix as not JS, and declared prefixes win.
+        let file = jitdump_with_declarations(&[(0, "JSC-")], "JSC-DFG: outer#abc");
+        assert_eq!(frames_of(file, false), None);
+    }
+
+    #[test]
+    fn longest_declared_prefix_wins() {
+        let file =
+            jitdump_with_declarations(&[(0, "JSC-"), (1, "JSC-FTL: ")], "JSC-FTL: outer#abc");
+        assert_eq!(
+            frames_of(file, false),
+            Some(vec![("outer#abc".to_owned(), None, true)])
         );
     }
 }
