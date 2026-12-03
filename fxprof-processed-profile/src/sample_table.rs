@@ -7,6 +7,7 @@ use crate::timestamp::{
 };
 use crate::writer::Writer;
 use crate::StackHandle;
+use serde::{Deserialize, Serialize};
 
 /// The sample table contains stacks with timestamps and some extra information.
 ///
@@ -27,7 +28,8 @@ pub struct SampleTable {
 }
 
 /// Specifies the meaning of the "weight" value of a thread's samples.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum WeightType {
     /// The weight is an integer multiplier. For example, "this stack was
     /// observed n times when sampling at the specified interval."
@@ -50,25 +52,13 @@ pub enum WeightType {
     Bytes,
 }
 
-impl WeightType {
-    pub(crate) fn from_json_str(s: &str) -> Option<Self> {
-        [Self::Samples, Self::TracingMs, Self::Bytes]
-            .into_iter()
-            .find(|v| v.as_json_str() == s)
-    }
-
-    pub(crate) fn as_json_str(&self) -> &'static str {
-        match self {
+impl Display for WeightType {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
             WeightType::Samples => "samples",
             WeightType::TracingMs => "tracing-ms",
             WeightType::Bytes => "bytes",
-        }
-    }
-}
-
-impl Display for WeightType {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_json_str())
+        })
     }
 }
 
@@ -163,7 +153,7 @@ impl SampleTable {
             w.name("length")?;
             w.number_value(len)?;
             w.name("weightType")?;
-            w.string_value(self.sample_weight_type.as_json_str())?;
+            w.serde_value(&self.sample_weight_type)?;
 
             // `timeDeltas` is emitted last so the permuted branch can move
             // `indexes` into the streaming iterator (JSON key order is not
@@ -288,7 +278,7 @@ impl NativeAllocationsTable {
             w.name("weight")?;
             w.number_array(&self.allocation_size)?;
             w.name("weightType")?;
-            w.string_value(WeightType::Bytes.as_json_str())?;
+            w.serde_value(&WeightType::Bytes)?;
             w.name("stack")?;
             write_stack_column(w, &self.stack)?;
             w.name("memoryAddress")?;

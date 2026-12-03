@@ -185,7 +185,7 @@ impl InternalCategory {
             w.name("name")?;
             w.string_value(&self.name)?;
             w.name("color")?;
-            self.color.write_json(w)?;
+            w.serde_value(&self.color)?;
             w.name("subcategories")?;
             w.array(|w| {
                 for sc in &self.subcategories {

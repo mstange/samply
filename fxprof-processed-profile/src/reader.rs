@@ -32,12 +32,9 @@ use crate::markers::MarkerFieldValueConsumer;
 use crate::process::Process;
 use crate::thread::Thread;
 use crate::{
-    CategoryColor, CategoryHandle, CounterDisplayConfig, CounterGraphType, CounterTooltipCo2,
-    CounterTooltipDataSource, CounterTooltipFormat, CounterTooltipRow, CounterTooltipScale,
-    CounterTooltipUnit, CpuDelta, DynamicSchemaMarker, DynamicSchemaMarkerField,
-    DynamicSchemaMarkerFieldFormat, DynamicSchemaMarkerGraph, DynamicSchemaMarkerSchema,
-    FrameFlags, GraphColor, LibraryInfo, MarkerFieldPIICategory, MarkerFlowFieldFormat,
-    MarkerGraphType, MarkerLocations, MarkerNumberFieldFormat, MarkerStringFieldFormat,
+    CategoryColor, CategoryHandle, CounterDisplayConfig, CpuDelta, DynamicSchemaMarker,
+    DynamicSchemaMarkerField, DynamicSchemaMarkerFieldFormat, DynamicSchemaMarkerGraph,
+    DynamicSchemaMarkerSchema, FrameFlags, LibraryInfo, MarkerLocations, MarkerStringFieldFormat,
     MarkerTiming, MarkerTypeHandle, PlatformSpecificReferenceTimestamp, ProcessHandle, Profile,
     ReferenceTimestamp, SamplingInterval, SourceLocation, StackHandle, StringHandle,
     SubcategoryHandle, ThreadHandle, TimelineUnit, Timestamp, WeightType,
@@ -284,7 +281,7 @@ struct RawSampleUnits {
 #[derive(Deserialize)]
 struct RawCategory {
     name: String,
-    color: String,
+    color: CategoryColor,
     subcategories: Vec<String>,
 }
 
@@ -297,27 +294,9 @@ struct RawMarkerSchema {
     tooltip_label: Option<String>,
     table_label: Option<String>,
     description: Option<String>,
-    fields: Vec<RawMarkerField>,
+    fields: Vec<DynamicSchemaMarkerField>,
     #[serde(default)]
-    graphs: Vec<RawMarkerGraph>,
-}
-
-#[derive(Deserialize)]
-struct RawMarkerField {
-    key: String,
-    #[serde(default)]
-    label: String,
-    format: String,
-    #[serde(default, rename = "containsPII")]
-    contains_pii: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct RawMarkerGraph {
-    key: String,
-    #[serde(rename = "type")]
-    graph_type: String,
-    color: Option<String>,
+    graphs: Vec<DynamicSchemaMarkerGraph>,
 }
 
 #[derive(Deserialize)]
@@ -415,7 +394,7 @@ struct RawThread {
 #[serde(rename_all = "camelCase")]
 struct RawSamples {
     length: usize,
-    weight_type: String,
+    weight_type: WeightType,
     stack: Vec<Option<u32>>,
     weight: Vec<i32>,
     #[serde(rename = "threadCPUDelta")]
@@ -454,7 +433,7 @@ struct RawCounter {
     main_thread_index: usize,
     pid: String,
     samples: RawCounterSamples,
-    display: RawCounterDisplay,
+    display: CounterDisplayConfig,
 }
 
 #[derive(Deserialize)]
@@ -464,45 +443,6 @@ struct RawCounterSamples {
     count: Vec<f64>,
     number: Vec<u32>,
     time_deltas: Column<f64>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawCounterDisplay {
-    graph_type: String,
-    unit: String,
-    color: String,
-    marker_schema_location: Option<String>,
-    sort_weight: i32,
-    label: String,
-    tooltip_rows: Vec<RawTooltipRow>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawTooltipRow {
-    #[serde(rename = "type")]
-    row_type: String,
-    source: Option<String>,
-    format: Option<RawTooltipFormat>,
-    label: Option<String>,
-    label_key: Option<String>,
-    #[serde(default)]
-    requires_preview_selection: bool,
-}
-
-#[derive(Deserialize)]
-struct RawTooltipFormat {
-    unit: String,
-    co2: Option<String>,
-    scale: Option<String>,
-}
-
-fn parse_enum<T>(parse: impl Fn(&str) -> Option<T>, s: &str, what: &str) -> Result<T> {
-    match parse(s) {
-        Some(v) => Ok(v),
-        None => unexpected(format!("unknown {what} {s:?}")),
-    }
 }
 
 fn get<T: Copy>(
@@ -879,11 +819,7 @@ fn build_profile(raw: RawProfile, slabs: &Slabs) -> Result<Profile> {
         thread.set_show_markers_in_timeline(t.show_markers_in_timeline);
 
         let s = t.samples;
-        thread.set_samples_weight_type(parse_enum(
-            WeightType::from_json_str,
-            &s.weight_type,
-            "weight type",
-        )?);
+        thread.set_samples_weight_type(s.weight_type);
         let times = timestamps_from_deltas(slabs.column(s.time_deltas)?);
         check_len(times.len(), s.length, "samples.timeDeltas")?;
         check_len(s.stack.len(), s.length, "samples.stack")?;
@@ -1020,7 +956,7 @@ fn build_profile(raw: RawProfile, slabs: &Slabs) -> Result<Profile> {
         let mut counter = Counter::new(
             &c.name,
             &c.category,
-            read_counter_display(c.display)?,
+            c.display,
             &c.description,
             thread.process(),
             &c.pid,
@@ -1060,8 +996,7 @@ fn build_profile(raw: RawProfile, slabs: &Slabs) -> Result<Profile> {
 fn read_categories(profile: &mut Profile, categories: Vec<RawCategory>) -> Result<()> {
     profile.categories.clear();
     for c in categories {
-        let color = parse_enum(CategoryColor::from_json_str, &c.color, "category color")?;
-        let mut category = InternalCategory::new(&c.name, color);
+        let mut category = InternalCategory::new(&c.name, c.color);
         let mut subcategories = c.subcategories.iter();
         if subcategories.next().map(String::as_str) != Some("Other") {
             return unexpected(format!(
@@ -1140,50 +1075,6 @@ fn read_marker_schema(schema: RawMarkerSchema, category: u8) -> Result<DynamicSc
             other => return unexpected(format!("marker display location {other:?}")),
         };
     }
-    let fields = schema
-        .fields
-        .into_iter()
-        .map(|f| {
-            let format = if let Some(format) = MarkerStringFieldFormat::from_json_str(&f.format) {
-                DynamicSchemaMarkerFieldFormat::String(format)
-            } else if let Some(format) = MarkerNumberFieldFormat::from_json_str(&f.format) {
-                DynamicSchemaMarkerFieldFormat::Number(format)
-            } else if let Some(format) = MarkerFlowFieldFormat::from_json_str(&f.format) {
-                DynamicSchemaMarkerFieldFormat::Flow(format)
-            } else {
-                return unexpected(format!("marker field format {:?}", f.format));
-            };
-            let contains_pii = f
-                .contains_pii
-                .iter()
-                .map(|p| parse_enum(MarkerFieldPIICategory::from_json_str, p, "PII category"))
-                .collect::<Result<_>>()?;
-            Ok(DynamicSchemaMarkerField {
-                key: f.key,
-                label: f.label,
-                format,
-                contains_pii,
-            })
-        })
-        .collect::<Result<_>>()?;
-    let graphs = schema
-        .graphs
-        .into_iter()
-        .map(|g| {
-            Ok(DynamicSchemaMarkerGraph {
-                key: g.key,
-                graph_type: parse_enum(
-                    MarkerGraphType::from_json_str,
-                    &g.graph_type,
-                    "graph type",
-                )?,
-                color: g
-                    .color
-                    .map(|c| parse_enum(GraphColor::from_json_str, &c, "graph color"))
-                    .transpose()?,
-            })
-        })
-        .collect::<Result<_>>()?;
     Ok(DynamicSchemaMarkerSchema {
         type_name: schema.name,
         category: CategoryHandle(category),
@@ -1192,54 +1083,7 @@ fn read_marker_schema(schema: RawMarkerSchema, category: u8) -> Result<DynamicSc
         chart_label: schema.chart_label,
         tooltip_label: schema.tooltip_label,
         table_label: schema.table_label,
-        fields,
-        graphs,
-    })
-}
-
-fn read_counter_display(d: RawCounterDisplay) -> Result<CounterDisplayConfig> {
-    let tooltip_rows = d
-        .tooltip_rows
-        .into_iter()
-        .map(|row| match row.row_type.as_str() {
-            "separator" => Ok(CounterTooltipRow::Separator),
-            "value" => {
-                let (Some(source), Some(format), Some(label)) = (row.source, row.format, row.label)
-                else {
-                    return unexpected("incomplete counter tooltip row");
-                };
-                Ok(CounterTooltipRow::Value {
-                    source: parse_enum(
-                        CounterTooltipDataSource::from_json_str,
-                        &source,
-                        "tooltip data source",
-                    )?,
-                    format: CounterTooltipFormat {
-                        unit: parse_enum(CounterTooltipUnit::from_json_str, &format.unit, "unit")?,
-                        co2: format
-                            .co2
-                            .map(|c| parse_enum(CounterTooltipCo2::from_json_str, &c, "co2"))
-                            .transpose()?,
-                        scale: format
-                            .scale
-                            .map(|s| parse_enum(CounterTooltipScale::from_json_str, &s, "scale"))
-                            .transpose()?,
-                    },
-                    label,
-                    label_key: row.label_key,
-                    requires_preview_selection: row.requires_preview_selection,
-                })
-            }
-            other => unexpected(format!("counter tooltip row type {other:?}")),
-        })
-        .collect::<Result<_>>()?;
-    Ok(CounterDisplayConfig {
-        graph_type: parse_enum(CounterGraphType::from_json_str, &d.graph_type, "graph type")?,
-        unit: d.unit,
-        color: parse_enum(GraphColor::from_json_str, &d.color, "graph color")?,
-        marker_schema_location: d.marker_schema_location,
-        sort_weight: d.sort_weight,
-        label: d.label,
-        tooltip_rows,
+        fields: schema.fields,
+        graphs: schema.graphs,
     })
 }

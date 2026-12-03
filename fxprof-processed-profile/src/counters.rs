@@ -3,6 +3,7 @@ use std::io::Write;
 use crate::timestamp::{write_timestamps_as_deltas, write_timestamps_as_deltas_with_permutation};
 use crate::writer::Writer;
 use crate::{GraphColor, ProcessHandle, Timestamp};
+use serde::{Deserialize, Serialize};
 
 /// A handle that identifies a counter in a [`Profile`](crate::Profile). Created
 /// with [`Profile::add_counter`](crate::Profile::add_counter).
@@ -17,7 +18,8 @@ use crate::{GraphColor, ProcessHandle, Timestamp};
 pub struct CounterHandle(pub(crate) usize);
 
 /// How a counter's samples are graphed in the profiler UI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum CounterGraphType {
     /// Values are absolute levels (e.g. current memory usage).
     LineAccumulated,
@@ -25,23 +27,9 @@ pub enum CounterGraphType {
     LineRate,
 }
 
-impl CounterGraphType {
-    pub(crate) fn from_json_str(s: &str) -> Option<Self> {
-        [Self::LineAccumulated, Self::LineRate]
-            .into_iter()
-            .find(|v| v.as_json_str() == s)
-    }
-
-    fn as_json_str(self) -> &'static str {
-        match self {
-            CounterGraphType::LineAccumulated => "line-accumulated",
-            CounterGraphType::LineRate => "line-rate",
-        }
-    }
-}
-
 /// The per-sample data source a counter tooltip row reads from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum CounterTooltipDataSource {
     /// `samples.count[i]`.
     Count,
@@ -63,40 +51,9 @@ pub enum CounterTooltipDataSource {
     SampleNumber,
 }
 
-impl CounterTooltipDataSource {
-    pub(crate) fn from_json_str(s: &str) -> Option<Self> {
-        [
-            Self::Count,
-            Self::Rate,
-            Self::CpuRatio,
-            Self::Accumulated,
-            Self::CountRange,
-            Self::SelectionTotal,
-            Self::SelectionRate,
-            Self::CommittedRangeTotal,
-            Self::SampleNumber,
-        ]
-        .into_iter()
-        .find(|v| v.as_json_str() == s)
-    }
-
-    fn as_json_str(self) -> &'static str {
-        match self {
-            CounterTooltipDataSource::Count => "count",
-            CounterTooltipDataSource::Rate => "rate",
-            CounterTooltipDataSource::CpuRatio => "cpu-ratio",
-            CounterTooltipDataSource::Accumulated => "accumulated",
-            CounterTooltipDataSource::CountRange => "count-range",
-            CounterTooltipDataSource::SelectionTotal => "selection-total",
-            CounterTooltipDataSource::SelectionRate => "selection-rate",
-            CounterTooltipDataSource::CommittedRangeTotal => "committed-range-total",
-            CounterTooltipDataSource::SampleNumber => "sample-number",
-        }
-    }
-}
-
 /// The base unit used to format a tooltip row's value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum CounterTooltipUnit {
     Bytes,
     BytesPerSecond,
@@ -104,52 +61,17 @@ pub enum CounterTooltipUnit {
     Number,
 }
 
-impl CounterTooltipUnit {
-    pub(crate) fn from_json_str(s: &str) -> Option<Self> {
-        [
-            Self::Bytes,
-            Self::BytesPerSecond,
-            Self::Percent,
-            Self::Number,
-        ]
-        .into_iter()
-        .find(|v| v.as_json_str() == s)
-    }
-
-    fn as_json_str(self) -> &'static str {
-        match self {
-            CounterTooltipUnit::Bytes => "bytes",
-            CounterTooltipUnit::BytesPerSecond => "bytes-per-second",
-            CounterTooltipUnit::Percent => "percent",
-            CounterTooltipUnit::Number => "number",
-        }
-    }
-}
-
 /// Optional CO₂e estimate rendered alongside the value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum CounterTooltipCo2 {
     PerByte,
     PerWatthour,
 }
 
-impl CounterTooltipCo2 {
-    pub(crate) fn from_json_str(s: &str) -> Option<Self> {
-        [Self::PerByte, Self::PerWatthour]
-            .into_iter()
-            .find(|v| v.as_json_str() == s)
-    }
-
-    fn as_json_str(self) -> &'static str {
-        match self {
-            CounterTooltipCo2::PerByte => "per-byte",
-            CounterTooltipCo2::PerWatthour => "per-watthour",
-        }
-    }
-}
-
 /// Auto-scaling unit ladder applied to a tooltip row's value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum CounterTooltipScale {
     /// kW / W / mW / µW.
     Power,
@@ -157,55 +79,26 @@ pub enum CounterTooltipScale {
     Energy,
 }
 
-impl CounterTooltipScale {
-    pub(crate) fn from_json_str(s: &str) -> Option<Self> {
-        [Self::Power, Self::Energy]
-            .into_iter()
-            .find(|v| v.as_json_str() == s)
-    }
-
-    fn as_json_str(self) -> &'static str {
-        match self {
-            CounterTooltipScale::Power => "power",
-            CounterTooltipScale::Energy => "energy",
-        }
-    }
-}
-
 /// How a counter tooltip row's value should be formatted.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CounterTooltipFormat {
     /// The base formatter for the value.
     pub unit: CounterTooltipUnit,
     /// When set, an additional CO₂e estimate is shown next to the value.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub co2: Option<CounterTooltipCo2>,
     /// When set, the value is rendered using the named auto-scaling unit
     /// ladder.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub scale: Option<CounterTooltipScale>,
 }
 
-impl CounterTooltipFormat {
-    fn write_json<W: Write>(&self, w: &mut Writer<W>) -> std::io::Result<()> {
-        w.object(|w| {
-            w.name("unit")?;
-            w.string_value(self.unit.as_json_str())?;
-            if let Some(co2) = self.co2 {
-                w.name("co2")?;
-                w.string_value(co2.as_json_str())?;
-            }
-            if let Some(scale) = self.scale {
-                w.name("scale")?;
-                w.string_value(scale.as_json_str())?;
-            }
-            Ok(())
-        })
-    }
-}
-
 /// One row inside a counter's hover tooltip.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
 pub enum CounterTooltipRow {
     /// A row that reads a per-sample value and formats it.
+    #[serde(rename_all = "camelCase")]
     Value {
         /// Where the numeric value comes from.
         source: CounterTooltipDataSource,
@@ -214,55 +107,20 @@ pub enum CounterTooltipRow {
         /// English text used as a fallback when no translation applies.
         label: String,
         /// Optional stable identifier the renderer maps to a translation.
+        #[serde(skip_serializing_if = "Option::is_none")]
         label_key: Option<String>,
         /// When true, the row is hidden unless there is a non-empty preview
         /// selection.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         requires_preview_selection: bool,
     },
     /// A visual separator between groups of rows.
     Separator,
 }
 
-impl CounterTooltipRow {
-    fn write_json<W: Write>(&self, w: &mut Writer<W>) -> std::io::Result<()> {
-        w.object(|w| {
-            match self {
-                CounterTooltipRow::Value {
-                    source,
-                    format,
-                    label,
-                    label_key,
-                    requires_preview_selection,
-                } => {
-                    w.name("type")?;
-                    w.string_value("value")?;
-                    w.name("source")?;
-                    w.string_value(source.as_json_str())?;
-                    w.name("format")?;
-                    format.write_json(w)?;
-                    w.name("label")?;
-                    w.string_value(label)?;
-                    if let Some(key) = label_key {
-                        w.name("labelKey")?;
-                        w.string_value(key)?;
-                    }
-                    if *requires_preview_selection {
-                        w.name("requiresPreviewSelection")?;
-                        w.bool_value(true)?;
-                    }
-                }
-                CounterTooltipRow::Separator => {
-                    w.name("type")?;
-                    w.string_value("separator")?;
-                }
-            }
-            Ok(())
-        })
-    }
-}
-
 /// Metadata describing how a counter should be rendered in the profiler UI.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CounterDisplayConfig {
     /// The kind of graph used to render the counter's samples.
     pub graph_type: CounterGraphType,
@@ -342,33 +200,6 @@ impl CounterDisplayConfig {
             label: name.to_owned(),
             tooltip_rows: generic_tooltip_rows(name),
         }
-    }
-
-    fn write_json<W: Write>(&self, w: &mut Writer<W>) -> std::io::Result<()> {
-        w.object(|w| {
-            w.name("graphType")?;
-            w.string_value(self.graph_type.as_json_str())?;
-            w.name("unit")?;
-            w.string_value(&self.unit)?;
-            w.name("color")?;
-            self.color.write_json(w)?;
-            w.name("markerSchemaLocation")?;
-            match &self.marker_schema_location {
-                Some(s) => w.string_value(s)?,
-                None => w.null_value()?,
-            }
-            w.name("sortWeight")?;
-            w.number_value(self.sort_weight)?;
-            w.name("label")?;
-            w.string_value(&self.label)?;
-            w.name("tooltipRows")?;
-            w.array(|w| {
-                for row in &self.tooltip_rows {
-                    row.write_json(w)?;
-                }
-                Ok(())
-            })
-        })
     }
 }
 
@@ -619,7 +450,7 @@ impl Counter {
             w.name("samples")?;
             self.samples.write_json(w)?;
             w.name("display")?;
-            self.display.write_json(w)
+            w.serde_value(&self.display)
         })
     }
 }

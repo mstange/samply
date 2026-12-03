@@ -3,6 +3,7 @@
 use std::io::Write;
 
 use json_slabs::{Builder, SlabPrimitive, SLAB_REF_KEY};
+use struson::serde::SerializerError;
 use struson::writer::{FiniteNumber, JsonNumberError, JsonStreamWriter, JsonWriter};
 
 /// All write_json methods in this crate take a `Writer`.
@@ -110,6 +111,14 @@ impl<'p, W: Write> Writer<'_, 'p, W> {
     #[inline]
     pub fn null_value(&mut self) -> std::io::Result<()> {
         self.json.null_value()
+    }
+
+    /// Writes a value through its `Serialize` implementation.
+    pub fn serde_value<T: serde::Serialize>(&mut self, value: &T) -> std::io::Result<()> {
+        self.json.serialize_value(value).map_err(|e| match e {
+            SerializerError::IoError(e) => e,
+            e => std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+        })
     }
 
     // -- JSLB routing -------------------------------------------------------

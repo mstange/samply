@@ -1,6 +1,3 @@
-use std::io::Write;
-
-use crate::writer::Writer;
 use crate::{CategoryHandle, Profile, StringHandle};
 
 use super::field_format::{
@@ -10,6 +7,7 @@ use super::types::{
     GraphColor, MarkerFieldKind, MarkerFieldPIICategory, MarkerGraphType, MarkerLocations,
     MarkerTypeHandle,
 };
+use serde::{Deserialize, Serialize};
 
 /// The trait for markers. You can implement [`Marker`](super::static_schema::Marker)
 /// instead, which will give you an implementation of [`DynamicSchemaMarker`] via
@@ -48,12 +46,14 @@ pub trait DynamicSchemaMarker {
 /// marker's implementation of [`push_field_values`](DynamicSchemaMarker::push_field_values).
 ///
 /// Used with runtime-generated marker schemas. Use [`MarkerField`](super::static_schema::MarkerField) when using [`Marker`](super::static_schema::Marker).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DynamicSchemaMarkerField {
     /// The field key. Must not be `type` or `cause`.
     pub key: String,
 
     /// The user-visible label of this field.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
 
     /// The format of this field.
@@ -62,6 +62,7 @@ pub struct DynamicSchemaMarkerField {
     /// The categories of privacy-sensitive information which can occur in this
     /// field's values, so that the Firefox Profiler can redact them when the
     /// user sanitizes the profile before uploading it. Usually empty.
+    #[serde(default, rename = "containsPII", skip_serializing_if = "Vec::is_empty")]
     pub contains_pii: Vec<MarkerFieldPIICategory>,
 }
 
@@ -175,7 +176,7 @@ pub struct DynamicSchemaMarkerSchema {
 ///
 /// Used with runtime-generated marker schemas. Use [`MarkerGraph`](super::static_schema::MarkerGraph)
 /// when using [`Marker`](super::static_schema::Marker).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DynamicSchemaMarkerGraph {
     /// Must match the `key` of one of the [`DynamicSchemaMarkerField`]s in the
     /// containing [`DynamicSchemaMarkerSchema::fields`], and that field must
@@ -186,25 +187,11 @@ pub struct DynamicSchemaMarkerGraph {
     /// of this graph line / bar graph segment.
     pub key: String,
     /// Whether this marker graph segment is a line or a bar graph segment.
+    #[serde(rename = "type")]
     pub graph_type: MarkerGraphType,
     /// The color of the graph segment. If `None`, the choice is up to the front-end.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<GraphColor>,
-}
-
-impl DynamicSchemaMarkerGraph {
-    pub(crate) fn write_json<W: Write>(&self, w: &mut Writer<W>) -> std::io::Result<()> {
-        w.object(|w| {
-            w.name("key")?;
-            w.string_value(&self.key)?;
-            w.name("type")?;
-            self.graph_type.write_json(w)?;
-            if let Some(color) = self.color {
-                w.name("color")?;
-                color.write_json(w)?;
-            }
-            Ok(())
-        })
-    }
 }
 
 /// Passed to [`DynamicSchemaMarker::push_field_values`].
@@ -215,7 +202,8 @@ pub trait MarkerFieldValueConsumer {
 }
 
 // A combined enum for the format enums of all field kinds.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
 pub enum DynamicSchemaMarkerFieldFormat {
     String(MarkerStringFieldFormat),
     Number(MarkerNumberFieldFormat),
@@ -228,14 +216,6 @@ impl DynamicSchemaMarkerFieldFormat {
             DynamicSchemaMarkerFieldFormat::String(_) => MarkerFieldKind::String,
             DynamicSchemaMarkerFieldFormat::Number(_) => MarkerFieldKind::Number,
             DynamicSchemaMarkerFieldFormat::Flow(_) => MarkerFieldKind::Flow,
-        }
-    }
-
-    pub(crate) fn write_json<W: Write>(&self, w: &mut Writer<W>) -> std::io::Result<()> {
-        match self {
-            DynamicSchemaMarkerFieldFormat::String(f) => f.write_json(w),
-            DynamicSchemaMarkerFieldFormat::Number(f) => f.write_json(w),
-            DynamicSchemaMarkerFieldFormat::Flow(f) => f.write_json(w),
         }
     }
 }

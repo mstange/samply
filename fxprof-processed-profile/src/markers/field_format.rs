@@ -1,9 +1,8 @@
-use std::io::Write;
-
-use crate::writer::Writer;
+use serde::{Deserialize, Serialize};
 
 /// The field format for marker fields of kind [`MarkerFieldKind::String`](super::types::MarkerFieldKind::String).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum MarkerStringFieldFormat {
     // ----------------------------------------------------
     // String types.
@@ -23,37 +22,13 @@ pub enum MarkerStringFieldFormat {
     /// Important: Do not put URL or file path information here, as it will not
     /// be sanitized during profile upload. Please be careful with including
     /// other types of PII here as well.
+    #[serde(rename = "unique-string")]
     String,
 }
 
-impl MarkerStringFieldFormat {
-    pub(crate) fn from_json_str(s: &str) -> Option<Self> {
-        [
-            Self::Url,
-            Self::FilePath,
-            Self::SanitizedString,
-            Self::String,
-        ]
-        .into_iter()
-        .find(|v| v.as_json_str() == s)
-    }
-
-    fn as_json_str(&self) -> &'static str {
-        match self {
-            MarkerStringFieldFormat::Url => "url",
-            MarkerStringFieldFormat::FilePath => "file-path",
-            MarkerStringFieldFormat::SanitizedString => "sanitized-string",
-            MarkerStringFieldFormat::String => "unique-string",
-        }
-    }
-
-    pub(crate) fn write_json<W: Write>(&self, w: &mut Writer<W>) -> std::io::Result<()> {
-        w.string_value(self.as_json_str())
-    }
-}
-
 /// The field format for marker fields of kind [`MarkerFieldKind::Number`](super::types::MarkerFieldKind::Number).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum MarkerNumberFieldFormat {
     // ----------------------------------------------------
     // Numeric types
@@ -111,73 +86,18 @@ pub enum MarkerNumberFieldFormat {
     Decimal,
 }
 
-impl MarkerNumberFieldFormat {
-    pub(crate) fn from_json_str(s: &str) -> Option<Self> {
-        [
-            Self::Duration,
-            Self::Time,
-            Self::Seconds,
-            Self::Milliseconds,
-            Self::Microseconds,
-            Self::Nanoseconds,
-            Self::Bytes,
-            Self::Percentage,
-            Self::Integer,
-            Self::Decimal,
-        ]
-        .into_iter()
-        .find(|v| v.as_json_str() == s)
-    }
-
-    fn as_json_str(&self) -> &'static str {
-        match self {
-            MarkerNumberFieldFormat::Duration => "duration",
-            MarkerNumberFieldFormat::Time => "time",
-            MarkerNumberFieldFormat::Seconds => "seconds",
-            MarkerNumberFieldFormat::Milliseconds => "milliseconds",
-            MarkerNumberFieldFormat::Microseconds => "microseconds",
-            MarkerNumberFieldFormat::Nanoseconds => "nanoseconds",
-            MarkerNumberFieldFormat::Bytes => "bytes",
-            MarkerNumberFieldFormat::Percentage => "percentage",
-            MarkerNumberFieldFormat::Integer => "integer",
-            MarkerNumberFieldFormat::Decimal => "decimal",
-        }
-    }
-
-    pub(crate) fn write_json<W: Write>(&self, w: &mut Writer<W>) -> std::io::Result<()> {
-        w.string_value(self.as_json_str())
-    }
-}
-
 /// The field format for marker fields of kind [`MarkerFieldKind::Flow`](super::types::MarkerFieldKind::Flow).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MarkerFlowFieldFormat {
     /// A flow is a u64 identifier that's unique across processes. All of
     /// the markers with same flow id before a terminating flow id will be
     /// considered part of the same "flow" and linked together.
+    #[serde(rename = "flow-id")]
     Flow,
 
     /// A terminating flow ends a flow of a particular id and allows that id
     /// to be reused again. It often makes sense for destructors to create
     /// a marker with a field of this type.
+    #[serde(rename = "terminating-flow-id")]
     TerminatingFlow,
-}
-
-impl MarkerFlowFieldFormat {
-    pub(crate) fn from_json_str(s: &str) -> Option<Self> {
-        [Self::Flow, Self::TerminatingFlow]
-            .into_iter()
-            .find(|v| v.as_json_str() == s)
-    }
-
-    fn as_json_str(&self) -> &'static str {
-        match self {
-            MarkerFlowFieldFormat::Flow => "flow-id",
-            MarkerFlowFieldFormat::TerminatingFlow => "terminating-flow-id",
-        }
-    }
-
-    pub(crate) fn write_json<W: Write>(&self, w: &mut Writer<W>) -> std::io::Result<()> {
-        w.string_value(self.as_json_str())
-    }
 }

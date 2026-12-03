@@ -2997,6 +2997,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9a8eaaf563e9de627dadbe66ff8b7ef8f065fc69844c90ed6acdc90bdc9f0571"
 dependencies = [
  "duplicate",
+ "serde_core",
  "strum",
  "thiserror 2.0.20",
 ]

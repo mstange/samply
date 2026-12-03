@@ -7,7 +7,7 @@ use super::dynamic_schema::{
     DynamicSchemaMarkerField, DynamicSchemaMarkerGraph, DynamicSchemaMarkerSchema,
 };
 use super::field_kind_counts::MarkerFieldKindCounts;
-use super::serialization::{write_schema_display, write_schema_field};
+use super::serialization::write_schema_display;
 use super::static_schema::{Marker, MarkerFieldsTrait};
 use super::types::MarkerLocations;
 
@@ -121,7 +121,7 @@ impl InternalMarkerSchema {
             w.name("fields")?;
             w.array(|w| {
                 for field in &self.fields {
-                    write_schema_field(w, field)?;
+                    w.serde_value(field)?;
                 }
                 Ok(())
             })?;
@@ -129,7 +129,7 @@ impl InternalMarkerSchema {
                 w.name("graphs")?;
                 w.array(|w| {
                     for graph in &self.graphs {
-                        graph.write_json(w)?;
+                        w.serde_value(graph)?;
                     }
                     Ok(())
                 })?;

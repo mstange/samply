@@ -1,9 +1,7 @@
-use std::io::Write;
-
 use bitflags::bitflags;
 
-use crate::writer::Writer;
 use crate::Timestamp;
+use serde::{Deserialize, Serialize};
 
 /// The handle for a marker. Returned from [`Profile::add_marker`](crate::Profile::add_marker).
 ///
@@ -100,7 +98,8 @@ bitflags! {
 }
 
 /// The type of a graph segment within a marker graph.
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum MarkerGraphType {
     /// As a bar graph.
     Bar,
@@ -110,32 +109,13 @@ pub enum MarkerGraphType {
     LineFilled,
 }
 
-impl MarkerGraphType {
-    pub(crate) fn from_json_str(s: &str) -> Option<Self> {
-        [Self::Bar, Self::Line, Self::LineFilled]
-            .into_iter()
-            .find(|v| v.as_json_str() == s)
-    }
-
-    fn as_json_str(self) -> &'static str {
-        match self {
-            MarkerGraphType::Bar => "bar",
-            MarkerGraphType::Line => "line",
-            MarkerGraphType::LineFilled => "line-filled",
-        }
-    }
-
-    pub(crate) fn write_json<W: Write>(self, w: &mut Writer<W>) -> std::io::Result<()> {
-        w.string_value(self.as_json_str())
-    }
-}
-
 /// The color used for a graph segment within a marker graph.
 ///
 /// These are named colors from the Firefox Profiler's graph palette (not
 /// arbitrary RGB values). When a marker schema uses one of these, the front-end
 /// picks the matching palette color.
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum GraphColor {
     /// Blue.
     Blue,
@@ -159,44 +139,6 @@ pub enum GraphColor {
     Yellow,
 }
 
-impl GraphColor {
-    pub(crate) fn from_json_str(s: &str) -> Option<Self> {
-        [
-            Self::Blue,
-            Self::Green,
-            Self::Grey,
-            Self::Ink,
-            Self::Magenta,
-            Self::Orange,
-            Self::Purple,
-            Self::Red,
-            Self::Teal,
-            Self::Yellow,
-        ]
-        .into_iter()
-        .find(|v| v.as_json_str() == s)
-    }
-
-    fn as_json_str(self) -> &'static str {
-        match self {
-            GraphColor::Blue => "blue",
-            GraphColor::Green => "green",
-            GraphColor::Grey => "grey",
-            GraphColor::Ink => "ink",
-            GraphColor::Magenta => "magenta",
-            GraphColor::Orange => "orange",
-            GraphColor::Purple => "purple",
-            GraphColor::Red => "red",
-            GraphColor::Teal => "teal",
-            GraphColor::Yellow => "yellow",
-        }
-    }
-
-    pub(crate) fn write_json<W: Write>(self, w: &mut Writer<W>) -> std::io::Result<()> {
-        w.string_value(self.as_json_str())
-    }
-}
-
 /// A category of privacy-sensitive information which can occur in the value of
 /// a marker field.
 ///
@@ -208,7 +150,8 @@ impl GraphColor {
 /// before uploading it: for each category the user chose to remove, the
 /// affected field values are redacted (or, for
 /// [`PrivateBrowsing`](Self::PrivateBrowsing), the entire marker is dropped).
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum MarkerFieldPIICategory {
     /// The value contains one or more URLs. URLs are stripped down to their
     /// origin when URLs are removed.
@@ -231,30 +174,4 @@ pub enum MarkerFieldPIICategory {
     /// non-empty string) are removed entirely when private browsing data is
     /// removed.
     PrivateBrowsing,
-}
-
-impl MarkerFieldPIICategory {
-    pub(crate) fn from_json_str(s: &str) -> Option<Self> {
-        [
-            Self::Url,
-            Self::ExtensionId,
-            Self::PreferenceValue,
-            Self::PrivateBrowsing,
-        ]
-        .into_iter()
-        .find(|v| v.as_json_str() == s)
-    }
-
-    fn as_json_str(self) -> &'static str {
-        match self {
-            MarkerFieldPIICategory::Url => "url",
-            MarkerFieldPIICategory::ExtensionId => "extension-id",
-            MarkerFieldPIICategory::PreferenceValue => "preference-value",
-            MarkerFieldPIICategory::PrivateBrowsing => "private-browsing",
-        }
-    }
-
-    pub(crate) fn write_json<W: Write>(self, w: &mut Writer<W>) -> std::io::Result<()> {
-        w.string_value(self.as_json_str())
-    }
 }
