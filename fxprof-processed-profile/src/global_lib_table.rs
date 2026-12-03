@@ -70,6 +70,10 @@ impl GlobalLibTable {
         self.used_libs[used_lib_index]
     }
 
+    pub fn library_handle_for_index(&self, index: GlobalLibIndex) -> LibraryHandle {
+        self.used_libs[index.0]
+    }
+
     pub fn used_lib_index(&self, lib_handle: LibraryHandle) -> Option<GlobalLibIndex> {
         self.used_lib_map.get(&lib_handle).cloned()
     }

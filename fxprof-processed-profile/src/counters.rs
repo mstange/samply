@@ -26,6 +26,12 @@ pub enum CounterGraphType {
 }
 
 impl CounterGraphType {
+    pub(crate) fn from_json_str(s: &str) -> Option<Self> {
+        [Self::LineAccumulated, Self::LineRate]
+            .into_iter()
+            .find(|v| v.as_json_str() == s)
+    }
+
     fn as_json_str(self) -> &'static str {
         match self {
             CounterGraphType::LineAccumulated => "line-accumulated",
@@ -58,6 +64,22 @@ pub enum CounterTooltipDataSource {
 }
 
 impl CounterTooltipDataSource {
+    pub(crate) fn from_json_str(s: &str) -> Option<Self> {
+        [
+            Self::Count,
+            Self::Rate,
+            Self::CpuRatio,
+            Self::Accumulated,
+            Self::CountRange,
+            Self::SelectionTotal,
+            Self::SelectionRate,
+            Self::CommittedRangeTotal,
+            Self::SampleNumber,
+        ]
+        .into_iter()
+        .find(|v| v.as_json_str() == s)
+    }
+
     fn as_json_str(self) -> &'static str {
         match self {
             CounterTooltipDataSource::Count => "count",
@@ -83,6 +105,17 @@ pub enum CounterTooltipUnit {
 }
 
 impl CounterTooltipUnit {
+    pub(crate) fn from_json_str(s: &str) -> Option<Self> {
+        [
+            Self::Bytes,
+            Self::BytesPerSecond,
+            Self::Percent,
+            Self::Number,
+        ]
+        .into_iter()
+        .find(|v| v.as_json_str() == s)
+    }
+
     fn as_json_str(self) -> &'static str {
         match self {
             CounterTooltipUnit::Bytes => "bytes",
@@ -101,6 +134,12 @@ pub enum CounterTooltipCo2 {
 }
 
 impl CounterTooltipCo2 {
+    pub(crate) fn from_json_str(s: &str) -> Option<Self> {
+        [Self::PerByte, Self::PerWatthour]
+            .into_iter()
+            .find(|v| v.as_json_str() == s)
+    }
+
     fn as_json_str(self) -> &'static str {
         match self {
             CounterTooltipCo2::PerByte => "per-byte",
@@ -119,6 +158,12 @@ pub enum CounterTooltipScale {
 }
 
 impl CounterTooltipScale {
+    pub(crate) fn from_json_str(s: &str) -> Option<Self> {
+        [Self::Power, Self::Energy]
+            .into_iter()
+            .find(|v| v.as_json_str() == s)
+    }
+
     fn as_json_str(self) -> &'static str {
         match self {
             CounterTooltipScale::Power => "power",

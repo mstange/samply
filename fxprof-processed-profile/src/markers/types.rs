@@ -111,6 +111,12 @@ pub enum MarkerGraphType {
 }
 
 impl MarkerGraphType {
+    pub(crate) fn from_json_str(s: &str) -> Option<Self> {
+        [Self::Bar, Self::Line, Self::LineFilled]
+            .into_iter()
+            .find(|v| v.as_json_str() == s)
+    }
+
     fn as_json_str(self) -> &'static str {
         match self {
             MarkerGraphType::Bar => "bar",
@@ -154,6 +160,23 @@ pub enum GraphColor {
 }
 
 impl GraphColor {
+    pub(crate) fn from_json_str(s: &str) -> Option<Self> {
+        [
+            Self::Blue,
+            Self::Green,
+            Self::Grey,
+            Self::Ink,
+            Self::Magenta,
+            Self::Orange,
+            Self::Purple,
+            Self::Red,
+            Self::Teal,
+            Self::Yellow,
+        ]
+        .into_iter()
+        .find(|v| v.as_json_str() == s)
+    }
+
     fn as_json_str(self) -> &'static str {
         match self {
             GraphColor::Blue => "blue",
@@ -211,6 +234,17 @@ pub enum MarkerFieldPIICategory {
 }
 
 impl MarkerFieldPIICategory {
+    pub(crate) fn from_json_str(s: &str) -> Option<Self> {
+        [
+            Self::Url,
+            Self::ExtensionId,
+            Self::PreferenceValue,
+            Self::PrivateBrowsing,
+        ]
+        .into_iter()
+        .find(|v| v.as_json_str() == s)
+    }
+
     fn as_json_str(self) -> &'static str {
         match self {
             MarkerFieldPIICategory::Url => "url",

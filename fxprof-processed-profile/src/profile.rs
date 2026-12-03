@@ -223,12 +223,12 @@ pub struct Profile {
     pub(crate) initial_selected_threads: Vec<ThreadHandle>,
     pub(crate) reference_timestamp: ReferenceTimestamp,
     pub(crate) platform_specific_reference_timestamp: Option<PlatformSpecificReferenceTimestamp>,
-    shared_data: ProfileSharedData,
+    pub(crate) shared_data: ProfileSharedData,
     pub(crate) marker_schemas: Vec<InternalMarkerSchema>,
-    static_schema_marker_types: FastHashMap<&'static str, MarkerTypeHandle>,
+    pub(crate) static_schema_marker_types: FastHashMap<String, MarkerTypeHandle>,
     pub(crate) symbolicated: bool,
-    used_pids: FastHashMap<u32, u32>,
-    used_tids: FastHashMap<u32, u32>,
+    pub(crate) used_pids: FastHashMap<u32, u32>,
+    pub(crate) used_tids: FastHashMap<u32, u32>,
 }
 
 impl Profile {
@@ -1012,7 +1012,7 @@ impl Profile {
         let schema = InternalMarkerSchema::from_static_schema::<T>(self);
         self.marker_schemas.push(schema);
         self.static_schema_marker_types
-            .insert(T::UNIQUE_MARKER_TYPE_NAME, handle);
+            .insert(T::UNIQUE_MARKER_TYPE_NAME.to_string(), handle);
         handle
     }
 
@@ -1137,6 +1137,21 @@ impl Profile {
         let mut collector = self.global_libs.address_collector();
         self.shared_data.gather_used_rvas(&mut collector);
         collector.finish(&self.global_libs)
+    }
+
+    /// Returns the libraries that have native symbols in this profile, for
+    /// example from [`Profile::make_symbolicated_profile`] or from a symbol
+    /// table set with [`Profile::set_lib_symbol_table`].
+    ///
+    /// The frames of the other libraries in
+    /// [`Profile::native_frame_addresses_per_library`] have no symbol
+    /// information.
+    pub fn libraries_with_native_symbols(&self) -> BTreeSet<LibraryHandle> {
+        self.shared_data
+            .native_symbols
+            .lib_indexes()
+            .map(|index| self.global_libs.library_handle_for_index(index))
+            .collect()
     }
 
     /// Create a symbolicated profile by combining this profile with the
@@ -1516,7 +1531,7 @@ impl Profile {
             w.name("interval")?;
             w.fp(self.interval.as_secs_f64() * 1000.0)?;
             w.name("preprocessedProfileVersion")?;
-            w.number_value(75u32)?;
+            w.number_value(crate::reader::PROCESSED_PROFILE_VERSION)?;
             w.name("processType")?;
             w.number_value(0u32)?;
             w.name("product")?;

@@ -27,6 +27,17 @@ pub enum MarkerStringFieldFormat {
 }
 
 impl MarkerStringFieldFormat {
+    pub(crate) fn from_json_str(s: &str) -> Option<Self> {
+        [
+            Self::Url,
+            Self::FilePath,
+            Self::SanitizedString,
+            Self::String,
+        ]
+        .into_iter()
+        .find(|v| v.as_json_str() == s)
+    }
+
     fn as_json_str(&self) -> &'static str {
         match self {
             MarkerStringFieldFormat::Url => "url",
@@ -101,6 +112,23 @@ pub enum MarkerNumberFieldFormat {
 }
 
 impl MarkerNumberFieldFormat {
+    pub(crate) fn from_json_str(s: &str) -> Option<Self> {
+        [
+            Self::Duration,
+            Self::Time,
+            Self::Seconds,
+            Self::Milliseconds,
+            Self::Microseconds,
+            Self::Nanoseconds,
+            Self::Bytes,
+            Self::Percentage,
+            Self::Integer,
+            Self::Decimal,
+        ]
+        .into_iter()
+        .find(|v| v.as_json_str() == s)
+    }
+
     fn as_json_str(&self) -> &'static str {
         match self {
             MarkerNumberFieldFormat::Duration => "duration",
@@ -136,6 +164,12 @@ pub enum MarkerFlowFieldFormat {
 }
 
 impl MarkerFlowFieldFormat {
+    pub(crate) fn from_json_str(s: &str) -> Option<Self> {
+        [Self::Flow, Self::TerminatingFlow]
+            .into_iter()
+            .find(|v| v.as_json_str() == s)
+    }
+
     fn as_json_str(&self) -> &'static str {
         match self {
             MarkerFlowFieldFormat::Flow => "flow-id",

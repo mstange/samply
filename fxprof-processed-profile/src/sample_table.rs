@@ -51,6 +51,12 @@ pub enum WeightType {
 }
 
 impl WeightType {
+    pub(crate) fn from_json_str(s: &str) -> Option<Self> {
+        [Self::Samples, Self::TracingMs, Self::Bytes]
+            .into_iter()
+            .find(|v| v.as_json_str() == s)
+    }
+
     pub(crate) fn as_json_str(&self) -> &'static str {
         match self {
             WeightType::Samples => "samples",

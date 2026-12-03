@@ -45,6 +45,27 @@ pub enum CategoryColor {
 }
 
 impl CategoryColor {
+    pub(crate) fn from_json_str(s: &str) -> Option<Self> {
+        [
+            Self::Transparent,
+            Self::LightBlue,
+            Self::Red,
+            Self::LightRed,
+            Self::Orange,
+            Self::Blue,
+            Self::Green,
+            Self::Purple,
+            Self::Yellow,
+            Self::Brown,
+            Self::Magenta,
+            Self::LightGreen,
+            Self::Gray,
+            Self::DarkGray,
+        ]
+        .into_iter()
+        .find(|v| v.as_json_str() == s)
+    }
+
     fn as_json_str(self) -> &'static str {
         match self {
             CategoryColor::Transparent => "transparent",

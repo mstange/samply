@@ -10,6 +10,9 @@
 //! processed-profile JSON or a [JsonSlabs](https://github.com/mstange/json-slabs)
 //! binary container.
 //!
+//! [`Profile::from_slice`] reads a profile back that this crate wrote, for
+//! example to symbolicate it on a different machine.
+//!
 //! ## Example
 //!
 //! ```
@@ -77,6 +80,7 @@ mod process;
 mod profile;
 mod profile_shared_data;
 mod profile_symbol_info;
+mod reader;
 mod reference_timestamp;
 mod resource_table;
 mod sample_table;
@@ -115,6 +119,7 @@ pub use profile::{
     FrameHandle, FrameSymbolInfo, Profile, ProfileFormat, SamplingInterval, SourceLocation,
     StackHandle, TimelineUnit,
 };
+pub use reader::ProfileReadError;
 pub use reference_timestamp::{PlatformSpecificReferenceTimestamp, ReferenceTimestamp};
 pub use sample_table::WeightType;
 pub use string_table::StringHandle;

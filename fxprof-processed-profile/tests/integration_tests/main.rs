@@ -8,14 +8,33 @@ use fxprof_processed_profile::symbol_info::{
 use fxprof_processed_profile::{
     Category, CategoryColor, CounterDisplayConfig, CpuDelta, FlowId, FrameAddress, FrameFlags,
     GraphColor, LibraryInfo, Marker, MarkerField, MarkerFieldPIICategory, MarkerGraph,
-    MarkerGraphType, MarkerLocations, MarkerTiming, Profile, ProfileFormat, ReferenceTimestamp,
-    SamplingInterval, Schema, StringHandle, Symbol, SymbolTable, Timestamp, WeightType,
+    MarkerGraphType, MarkerLocations, MarkerTiming, Profile, ProfileFormat, ProfileReadError,
+    ReferenceTimestamp, SamplingInterval, Schema, StringHandle, Symbol, SymbolTable, Timestamp,
+    WeightType,
 };
 
 // TODO: Add tests for SubcategoryHandle, ProcessHandle, ThreadHandle
 
 fn profile_as_json_value(profile: &Profile) -> serde_json::Value {
     serde_json::from_slice(&profile.to_vec(ProfileFormat::Json)).expect("profile JSON must parse")
+}
+
+/// Checks that reading the profile back, in either format, and writing it
+/// again gives the same bytes.
+fn assert_round_trips(profile: &Profile) {
+    let json = profile.to_vec(ProfileFormat::Json);
+    let jslb = profile.to_vec(ProfileFormat::JsonSlabs);
+    let from_json = Profile::from_slice(&json).expect("reading the JSON profile");
+    let from_jslb = Profile::from_slice(&jslb).expect("reading the JSLB profile");
+    assert_eq!(
+        String::from_utf8(from_json.to_vec(ProfileFormat::Json)).unwrap(),
+        String::from_utf8(json.clone()).unwrap()
+    );
+    assert_eq!(
+        String::from_utf8(from_jslb.to_vec(ProfileFormat::Json)).unwrap(),
+        String::from_utf8(json).unwrap()
+    );
+    assert!(from_json.to_vec(ProfileFormat::JsonSlabs) == jslb);
 }
 
 /// An example marker type with some text content.
@@ -303,6 +322,7 @@ fn profile_without_js() {
         1,
     );
 
+    assert_round_trips(&profile);
     insta::assert_json_snapshot!(profile_as_json_value(&profile));
 }
 
@@ -342,6 +362,7 @@ fn profile_with_js() {
         1,
     );
 
+    assert_round_trips(&profile);
     insta::assert_json_snapshot!(profile_as_json_value(&profile));
 }
 
@@ -420,6 +441,7 @@ fn profile_counters_with_sorted_processes() {
 
     profile.set_thread_samples_weight_type(thread0, WeightType::Bytes);
 
+    assert_round_trips(&profile);
     insta::assert_json_snapshot!(profile_as_json_value(&profile));
 }
 
@@ -484,6 +506,7 @@ fn test_flow_marker_fields() {
         flow_marker,
     );
 
+    assert_round_trips(&profile);
     insta::assert_json_snapshot!(profile_as_json_value(&profile));
 }
 
@@ -775,4 +798,271 @@ fn resymbolicating_interleaved_jit_tier_frames_is_idempotent() {
     let second = profile_as_json_value(&profile);
     assert_eq!(single_sample_stack(&second), expected);
     assert_eq!(first["shared"], second["shared"]);
+}
+
+/// A profile with frames in two libraries, for testing symbolication of
+/// profiles that were read back.
+fn build_two_lib_profile() -> Profile {
+    let mut profile = Profile::new(
+        "two libs",
+        ReferenceTimestamp::from_millis_since_unix_epoch(1636162232627.0),
+        SamplingInterval::from_nanos(250_000),
+    );
+    let process = profile.add_process("app", 123, Timestamp::from_millis_since_reference(0.5));
+    let main_thread = profile.add_thread(
+        process,
+        123,
+        Timestamp::from_millis_since_reference(0.5),
+        true,
+    );
+    let unnamed_thread = profile.add_thread(
+        process,
+        124,
+        Timestamp::from_millis_since_reference(1.25),
+        false,
+    );
+    // A second process with the same pid gets the pid "123.1".
+    let process2 = profile.add_process("app2", 123, Timestamp::from_millis_since_reference(7.0));
+    let thread2 = profile.add_thread(
+        process2,
+        200,
+        Timestamp::from_millis_since_reference(7.0),
+        true,
+    );
+    profile.set_process_end_time(process2, Timestamp::from_nanos_since_reference(9_123_457));
+
+    let lib_info = |name: &str| LibraryInfo {
+        name: name.to_string(),
+        debug_name: name.to_string(),
+        path: format!("/system/lib64/{name}"),
+        debug_path: format!("/system/lib64/{name}"),
+        debug_id: DebugId::from_breakpad("1234567890ABCDEF1234567890ABCDEF0").unwrap(),
+        code_id: Some("abcdef0123".to_string()),
+        arch: Some("arm64".to_string()),
+    };
+    let lib_a = profile.add_lib(lib_info("liba.so"));
+    let lib_b = profile.add_lib(lib_info("libb.so"));
+    for p in [process, process2] {
+        profile.add_lib_mapping(p, lib_a, 0x10000, 0x20000, 0);
+        profile.add_lib_mapping(p, lib_b, 0x30000, 0x40000, 0);
+    }
+
+    let category = profile.handle_for_category(Category("Native", CategoryColor::Blue));
+    let label = profile.handle_for_string("root label");
+    let root = profile.handle_for_frame_with_label(label, category, FrameFlags::empty());
+    let addresses = [
+        (process, vec![0x10100, 0x30200, 0x10380]),
+        (process, vec![0x10100, 0x30200, 0x30230]),
+        (process, vec![0x10100, 0x3ffff]),
+        (process2, vec![0x30010, 0x10010]),
+    ];
+    let mut stacks = Vec::new();
+    for (p, frames) in addresses {
+        let mut stack = Some(profile.handle_for_stack(root, None));
+        for (i, address) in frames.into_iter().enumerate() {
+            let frame_address = if i == 0 {
+                FrameAddress::ReturnAddress(p, address)
+            } else {
+                FrameAddress::InstructionPointer(p, address)
+            };
+            let frame =
+                profile.handle_for_frame_with_address(frame_address, category, FrameFlags::empty());
+            stack = Some(profile.handle_for_stack(frame, stack));
+        }
+        stacks.push(stack);
+    }
+
+    // Out of order, so that the samples are sorted when they're written.
+    for (ms, stack) in [(3.0, stacks[0]), (1.5, stacks[1]), (2.25, stacks[2])] {
+        profile.add_sample(
+            main_thread,
+            Timestamp::from_millis_since_reference(ms),
+            stack,
+            CpuDelta::from_micros(123),
+            1,
+        );
+    }
+    profile.add_sample_same_stack_zero_cpu(
+        main_thread,
+        Timestamp::from_millis_since_reference(3.5),
+        2,
+    );
+    profile.add_sample(
+        unnamed_thread,
+        Timestamp::from_millis_since_reference(1.75),
+        stacks[1],
+        CpuDelta::ZERO,
+        1,
+    );
+    profile.add_sample(
+        thread2,
+        Timestamp::from_millis_since_reference(8.0),
+        stacks[3],
+        CpuDelta::from_micros(1000),
+        1,
+    );
+    profile.add_allocation_sample(
+        process,
+        Timestamp::from_millis_since_reference(2.5),
+        stacks[0],
+        0x7f00_0000_1000,
+        -4096,
+    );
+
+    let marker_name = profile.handle_for_string("Interval");
+    let marker_text = profile.handle_for_string("some text");
+    let marker = profile.add_marker(
+        main_thread,
+        MarkerTiming::Interval(
+            Timestamp::from_millis_since_reference(1.0),
+            Timestamp::from_millis_since_reference(2.0),
+        ),
+        TextMarker {
+            name: marker_name,
+            text: marker_text,
+        },
+    );
+    profile.set_marker_stack(main_thread, marker, stacks[2]);
+    profile.add_marker(
+        unnamed_thread,
+        MarkerTiming::IntervalEnd(Timestamp::from_millis_since_reference(4.0)),
+        TextMarker {
+            name: marker_name,
+            text: marker_text,
+        },
+    );
+    profile
+}
+
+/// Symbol information for every address of the library `lib_name`, with an
+/// inlined frame if `inline` is true.
+fn symbol_info_for_lib(profile: &Profile, lib_name: &str, inline: bool) -> ProfileSymbolInfo {
+    let mut string_table = SymbolStringTable::new();
+    let mut lib_symbols = Vec::new();
+    for (lib_handle, addresses) in profile.native_frame_addresses_per_library() {
+        if profile.get_library_info(lib_handle).name != lib_name {
+            continue;
+        }
+        let sorted_addresses: Vec<u32> = addresses.into_iter().collect();
+        let file = string_table.index_for_string(&format!("src/{lib_name}.rs"));
+        let address_infos = sorted_addresses
+            .iter()
+            .map(|&address| {
+                let symbol_address = address & !0xff;
+                let symbol_name =
+                    string_table.index_for_string(&format!("{lib_name}::fn_{symbol_address:x}"));
+                let mut frames = Vec::new();
+                if inline {
+                    frames.push(AddressFrame {
+                        function_name: string_table.index_for_string("inlined_helper"),
+                        file: Some(file),
+                        line: Some(address & 0xff),
+                        col: Some(5),
+                        function_start_line: Some(1),
+                        function_start_col: Some(1),
+                        is_js: false,
+                    });
+                }
+                frames.push(AddressFrame {
+                    function_name: symbol_name,
+                    file: Some(file),
+                    line: Some(symbol_address / 0x100),
+                    col: None,
+                    function_start_line: None,
+                    function_start_col: None,
+                    is_js: false,
+                });
+                AddressInfo {
+                    symbol_name,
+                    symbol_start_address: symbol_address,
+                    symbol_size: Some(0x100),
+                    frames,
+                }
+            })
+            .collect();
+        lib_symbols.push(LibSymbolInfo {
+            lib_handle,
+            sorted_addresses,
+            address_infos,
+        });
+    }
+    ProfileSymbolInfo {
+        string_table,
+        lib_symbols,
+    }
+}
+
+fn symbolicate(profile: Profile, lib_name: &str, inline: bool) -> Profile {
+    let symbol_info = symbol_info_for_lib(&profile, lib_name, inline);
+    profile.make_symbolicated_profile(&symbol_info)
+}
+
+fn json_string(profile: &Profile) -> String {
+    String::from_utf8(profile.to_vec(ProfileFormat::Json)).unwrap()
+}
+
+/// What `samply record-android --on-device --presymbolicate` does: the device
+/// symbolicates some libraries, and the host reads the profile and
+/// symbolicates the rest.
+#[test]
+fn symbolicate_profile_after_reading() {
+    assert_round_trips(&build_two_lib_profile());
+    let partial = symbolicate(build_two_lib_profile(), "liba.so", true);
+    assert_round_trips(&partial);
+    const FRAME_FLAG_IS_INLINED: u64 = 1;
+    let frame_flags = &profile_as_json_value(&partial)["shared"]["frameTable"]["flags"];
+    assert!(frame_flags
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f.as_u64().unwrap() & FRAME_FLAG_IS_INLINED != 0));
+
+    for format in [ProfileFormat::Json, ProfileFormat::JsonSlabs] {
+        let bytes = symbolicate(build_two_lib_profile(), "liba.so", true).to_vec(format);
+        let read = Profile::from_slice(&bytes).unwrap();
+        let libs_with_symbols: Vec<&str> = read
+            .libraries_with_native_symbols()
+            .into_iter()
+            .map(|lib| read.get_library_info(lib).name.as_str())
+            .collect();
+        assert_eq!(libs_with_symbols, ["liba.so"]);
+
+        let expected = symbolicate(
+            symbolicate(build_two_lib_profile(), "liba.so", true),
+            "libb.so",
+            true,
+        );
+        assert_eq!(
+            json_string(&symbolicate(read, "libb.so", true)),
+            json_string(&expected)
+        );
+
+        // Symbolicating liba.so again replaces its inlined frames.
+        let read = Profile::from_slice(&bytes).unwrap();
+        let expected = symbolicate(
+            symbolicate(build_two_lib_profile(), "liba.so", true),
+            "liba.so",
+            false,
+        );
+        assert_eq!(
+            json_string(&symbolicate(read, "liba.so", false)),
+            json_string(&expected)
+        );
+    }
+}
+
+#[test]
+fn read_rejects_other_versions() {
+    let json = build_two_lib_profile().to_vec(ProfileFormat::Json);
+    let mut value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    value["meta"]["preprocessedProfileVersion"] = 74.into();
+    let other_version = serde_json::to_vec(&value).unwrap();
+    assert!(matches!(
+        Profile::from_slice(&other_version),
+        Err(ProfileReadError::UnsupportedVersion(74))
+    ));
+    assert!(matches!(
+        Profile::from_slice(b"not a profile"),
+        Err(ProfileReadError::Json(_))
+    ));
 }

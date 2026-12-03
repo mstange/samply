@@ -184,12 +184,12 @@ impl FrameInterner {
 // The format also has a `HasOriginalLocation` bit at `1 << 6`, but this crate
 // does not emit original locations yet - those are used by source maps which
 // our API doesn't support yet.
-const FLAG_IS_INLINED: u8 = 1 << 0;
-const FLAG_HAS_ADDRESS: u8 = 1 << 1;
-const FLAG_HAS_CATEGORY: u8 = 1 << 2;
-const FLAG_HAS_NATIVE_SYMBOL: u8 = 1 << 3;
-const FLAG_HAS_LINE: u8 = 1 << 4;
-const FLAG_HAS_COLUMN: u8 = 1 << 5;
+pub(crate) const FLAG_IS_INLINED: u8 = 1 << 0;
+pub(crate) const FLAG_HAS_ADDRESS: u8 = 1 << 1;
+pub(crate) const FLAG_HAS_CATEGORY: u8 = 1 << 2;
+pub(crate) const FLAG_HAS_NATIVE_SYMBOL: u8 = 1 << 3;
+pub(crate) const FLAG_HAS_LINE: u8 = 1 << 4;
+pub(crate) const FLAG_HAS_COLUMN: u8 = 1 << 5;
 
 /// One (template, address) pair, i.e. one row of the frame table.
 #[derive(Debug, Clone, Copy)]

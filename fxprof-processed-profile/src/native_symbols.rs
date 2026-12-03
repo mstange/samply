@@ -168,6 +168,10 @@ impl NativeSymbols {
         )
     }
 
+    pub fn lib_indexes(&self) -> impl Iterator<Item = GlobalLibIndex> + '_ {
+        self.set.store().lib_indexes.iter().copied()
+    }
+
     pub fn get_native_symbol_name(&self, native_symbol_index: NativeSymbolIndex) -> StringHandle {
         self.set.store().names[native_symbol_index.0 as usize]
     }
