@@ -358,8 +358,15 @@ fn process_trace(
                     return;
                 }
                 let source_id: u64 = parser.parse("SourceID");
+                let script_context_id: Address = parser.parse("ScriptContextID");
                 let url: String = parser.parse("Url");
-                context.handle_js_source_load(timestamp_raw, pid, source_id, url);
+                context.handle_js_source_load(
+                    timestamp_raw,
+                    pid,
+                    script_context_id.as_u64(),
+                    source_id,
+                    url,
+                );
             }
             "V8.js/MethodLoad/Start"
             | "Microsoft-JScript/MethodRuntime/MethodLoad"
@@ -371,6 +378,7 @@ fn process_trace(
                 let method_name: String = parser.parse("MethodName");
                 let method_start_address: Address = parser.parse("MethodStartAddress");
                 let method_size: u64 = parser.parse("MethodSize");
+                let script_context_id: Address = parser.parse("ScriptContextID");
                 let source_id: u64 = parser.parse("SourceID");
                 let line: u32 = parser.parse("Line");
                 let column: u32 = parser.parse("Column");
@@ -380,6 +388,7 @@ fn process_trace(
                     method_name,
                     method_start_address.as_u64(),
                     method_size as u32,
+                    script_context_id.as_u64(),
                     source_id,
                     line,
                     column,
