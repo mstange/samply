@@ -291,7 +291,8 @@ pub struct Process {
     pub parent_id: u32,
     pub thread_recycler: Option<ThreadRecycler>,
     pub jit_function_recycler: Option<JitFunctionRecycler>,
-    pub js_sources: HashMap<u64, String>,
+    /// Script URLs from JS SourceLoad events, keyed by (ScriptContextID, SourceID).
+    pub js_sources: HashMap<(u64, u64), String>,
 }
 
 impl Process {
@@ -1685,6 +1686,7 @@ impl ProfileContext {
         &mut self,
         timestamp_raw: u64,
         pid: u32,
+        script_context_id: u64,
         source_id: u64,
         url: String,
     ) {
@@ -1692,7 +1694,9 @@ impl ProfileContext {
             return;
         };
 
-        process.js_sources.insert(source_id, url);
+        process
+            .js_sources
+            .insert((script_context_id, source_id), url);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1703,6 +1707,7 @@ impl ProfileContext {
         method_name: String,
         method_start_address: u64,
         method_size: u32,
+        script_context_id: u64,
         source_id: u64,
         line: u32,
         column: u32,
@@ -1727,7 +1732,7 @@ impl ProfileContext {
         // location either stays in the name (old Firefox) or doesn't exist at all.
         let script_source = process
             .js_sources
-            .get(&source_id)
+            .get(&(script_context_id, source_id))
             .map(|url| JsScriptSource {
                 url,
                 function_start_line: line,
