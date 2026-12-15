@@ -71,13 +71,18 @@ impl ElfPltInfo {
         let plt_section = object_file.section_by_name(".plt")?;
         let got_plt_section = object_file.section_by_name(".got.plt")?;
 
-        let (plt_header_size, plt_entry_size) = match object_file.architecture() {
-            object::Architecture::X86_64
-            | object::Architecture::X86_64_X32
-            | object::Architecture::I386 => (16u64, 16u64),
-            object::Architecture::Aarch64 | object::Architecture::Aarch64_Ilp32 => (32u64, 16u64),
-            _ => return None,
-        };
+        let (plt_header_size, plt_entry_size, got_reserved_entries) =
+            match object_file.architecture() {
+                object::Architecture::X86_64
+                | object::Architecture::X86_64_X32
+                | object::Architecture::I386 => (16u64, 16u64, 3u64),
+                object::Architecture::Aarch64 | object::Architecture::Aarch64_Ilp32 => {
+                    (32u64, 16u64, 3u64)
+                }
+                // LoongArch only reserves two .got.plt entries: _dl_runtime_resolve and the link map.
+                object::Architecture::LoongArch64 => (32u64, 16u64, 2u64),
+                _ => return None,
+            };
 
         let got_entry_size = if object_file.is_64() { 8u64 } else { 4u64 };
 
@@ -87,7 +92,7 @@ impl ElfPltInfo {
             plt_entry_size,
             got_plt_start: got_plt_section.address(),
             got_entry_size,
-            got_reserved_entries_size: 3 * got_entry_size,
+            got_reserved_entries_size: got_reserved_entries * got_entry_size,
         })
     }
 
