@@ -14,6 +14,7 @@
  - All platforms: Old profiles in the profile store are deleted automatically, by default after 30 days or once the store exceeds 5 GB. Profiles created or opened within the last day are never deleted.
  - All platforms: The symbol cache limits (previously fixed at 10 GB / 2 weeks) can now be configured, and symbols used within the last day are no longer deleted at startup.
  - Linux: Fix recording on kernels whose page size is not 4 KiB.
+ - Linux: Add support for LoongArch64, both for recording and for importing `perf.data` files.
  - Windows: The Microsoft Symbol Server is enabled by default in the generated config file, so system library symbols work without `--windows-symbol-server`.
 
 ## 0.13.1 - 2025-02-01
