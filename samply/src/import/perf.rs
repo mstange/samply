@@ -10,7 +10,8 @@ use linux_perf_data::{linux_perf_event_reader, DsoInfo, DsoKey, PerfFileReader, 
 use linux_perf_event_reader::{EventRecord, RecordType};
 
 use crate::linux_shared::{
-    ConvertRegs, ConvertRegsAarch64, ConvertRegsX86_64, Converter, EventInterpretation, KnownEvent,
+    ConvertRegs, ConvertRegsAarch64, ConvertRegsLoongArch64, ConvertRegsX86_64, Converter,
+    EventInterpretation, KnownEvent,
 };
 use crate::shared::prop_types::ProfileCreationProps;
 
@@ -38,6 +39,17 @@ pub fn convert<C: Read + Seek>(
         Some("aarch64") => {
             let cache = framehop::aarch64::CacheAarch64::new();
             convert_impl::<framehop::aarch64::ArchAarch64, ConvertRegsAarch64, _>(
+                perf_file,
+                file_mod_time,
+                binary_lookup_dirs,
+                aux_file_lookup_dirs,
+                cache,
+                profile_creation_props,
+            )
+        }
+        Some("loongarch64") => {
+            let cache = framehop::loongarch64::CacheLoongArch64::new();
+            convert_impl::<framehop::loongarch64::ArchLoongArch64, ConvertRegsLoongArch64, _>(
                 perf_file,
                 file_mod_time,
                 binary_lookup_dirs,
