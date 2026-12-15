@@ -4,14 +4,13 @@ use std::io::{Read, Seek};
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-use framehop::{Module, Unwinder};
+use framehop::{Arch, Cache};
 use fxprof_processed_profile::{Profile, ReferenceTimestamp};
 use linux_perf_data::{linux_perf_event_reader, DsoInfo, DsoKey, PerfFileReader, PerfFileRecord};
 use linux_perf_event_reader::{EventRecord, RecordType};
 
 use crate::linux_shared::{
     ConvertRegs, ConvertRegsAarch64, ConvertRegsX86_64, Converter, EventInterpretation, KnownEvent,
-    MmapRangeOrVec,
 };
 use crate::shared::prop_types::ProfileCreationProps;
 
@@ -38,7 +37,7 @@ pub fn convert<C: Read + Seek>(
     let profile = match arch {
         Some("aarch64") => {
             let cache = framehop::aarch64::CacheAarch64::new();
-            convert_impl::<framehop::aarch64::UnwinderAarch64<MmapRangeOrVec>, ConvertRegsAarch64, _>(
+            convert_impl::<framehop::aarch64::ArchAarch64, ConvertRegsAarch64, _>(
                 perf_file,
                 file_mod_time,
                 binary_lookup_dirs,
@@ -55,7 +54,7 @@ pub fn convert<C: Read + Seek>(
                 );
             }
             let cache = framehop::x86_64::CacheX86_64::new();
-            convert_impl::<framehop::x86_64::UnwinderX86_64<MmapRangeOrVec>, ConvertRegsX86_64, _>(
+            convert_impl::<framehop::x86_64::ArchX86_64, ConvertRegsX86_64, _>(
                 perf_file,
                 file_mod_time,
                 binary_lookup_dirs,
@@ -68,17 +67,17 @@ pub fn convert<C: Read + Seek>(
     Ok(profile)
 }
 
-fn convert_impl<U, C, R>(
+fn convert_impl<A, C, R>(
     file: PerfFileReader<R>,
     file_mod_time: Option<SystemTime>,
     binary_lookup_dirs: Vec<PathBuf>,
     aux_file_lookup_dirs: Vec<PathBuf>,
-    cache: U::Cache,
+    cache: Cache<A>,
     profile_creation_props: ProfileCreationProps,
 ) -> Profile
 where
-    U: Unwinder<Module = Module<MmapRangeOrVec>> + Default,
-    C: ConvertRegs<UnwindRegs = U::UnwindRegs>,
+    A: Arch,
+    C: ConvertRegs<UnwindRegs = A::UnwindRegs>,
     R: Read,
 {
     let PerfFileReader {
@@ -164,7 +163,7 @@ where
         (initial_profile_name, Some(profile_name_postfix))
     };
 
-    let mut converter = Converter::<U>::new(
+    let mut converter = Converter::<A>::new(
         &profile_creation_props,
         reference_timestamp,
         &profile_name,

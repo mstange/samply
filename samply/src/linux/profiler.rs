@@ -19,9 +19,7 @@ use super::perf_group::{AttachMode, PerfGroup};
 use super::proc_maps;
 use super::process::SuspendedLaunchedProcess;
 use crate::linux_shared::vdso::VdsoObject;
-use crate::linux_shared::{
-    ConvertRegs, Converter, EventInterpretation, MmapRangeOrVec, OffCpuIndicator,
-};
+use crate::linux_shared::{ConvertRegs, Converter, EventInterpretation, OffCpuIndicator};
 use crate::shared::ctrl_c::CtrlC;
 use crate::shared::prop_types::{
     ProcessLaunchProps, ProfileCreationProps, RecordingMode, RecordingProps,
@@ -319,7 +317,7 @@ fn paranoia_level() -> Option<u32> {
 fn make_converter(
     interval: Duration,
     profile_creation_props: ProfileCreationProps,
-) -> Converter<framehop::UnwinderNative<MmapRangeOrVec, framehop::MayAllocateDuringUnwind>> {
+) -> Converter<framehop::ArchNative> {
     let interval_nanos = if interval.as_nanos() > 0 {
         interval.as_nanos() as u64
     } else {
@@ -344,9 +342,7 @@ fn make_converter(
         event_names: vec!["cycles".to_string()],
     };
 
-    let mut converter = Converter::<
-        framehop::UnwinderNative<MmapRangeOrVec, framehop::MayAllocateDuringUnwind>,
-    >::new(
+    let mut converter = Converter::<framehop::ArchNative>::new(
         &profile_creation_props,
         ReferenceTimestamp::from_system_time(SystemTime::now()),
         profile_creation_props.profile_name(),
@@ -371,9 +367,7 @@ fn init_profiler(
     interval: Duration,
     pid: u32,
     attach_mode: AttachMode,
-    converter: &mut Converter<
-        framehop::UnwinderNative<MmapRangeOrVec, framehop::MayAllocateDuringUnwind>,
-    >,
+    converter: &mut Converter<framehop::ArchNative>,
 ) -> PerfGroup {
     let interval_nanos = if interval.as_nanos() > 0 {
         interval.as_nanos() as u64
@@ -529,9 +523,7 @@ enum SamplerRequest {
 #[allow(clippy::too_many_arguments)]
 fn run_profiler(
     mut perf: PerfGroup,
-    mut converter: Converter<
-        framehop::UnwinderNative<MmapRangeOrVec, framehop::MayAllocateDuringUnwind>,
-    >,
+    mut converter: Converter<framehop::ArchNative>,
     time_limit: Option<Duration>,
     more_processes_request_receiver: Receiver<SamplerRequest>,
     more_processes_reply_sender: Sender<bool>,
