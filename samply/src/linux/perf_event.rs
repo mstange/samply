@@ -5,6 +5,7 @@ use std::ops::Range;
 use std::os::unix::io::RawFd;
 use std::rc::Rc;
 use std::sync::atomic::{fence, Ordering};
+use std::sync::OnceLock;
 use std::{cmp, fmt, io, mem, ptr, slice};
 
 use libc::{self, c_void, pid_t};
@@ -96,9 +97,22 @@ impl Drop for Perf {
     }
 }
 
+/// The system page size. This is not always 4096; for example, LoongArch kernels
+/// commonly use 16 KiB pages.
+///
+/// The perf mmap consists of one metadata page followed by the ring buffer pages,
+/// so this is also the offset of the ring buffer within the mapping.
+fn page_size() -> usize {
+    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        usize::try_from(page_size).expect("could not determine the page size")
+    })
+}
+
 #[inline]
 unsafe fn get_buffer<'a>(buffer: *const u8, size: u64) -> &'a [u8] {
-    slice::from_raw_parts(buffer.offset(4096), size as usize)
+    slice::from_raw_parts(buffer.add(page_size()), size as usize)
 }
 
 fn next_raw_event(
@@ -361,11 +375,11 @@ impl PerfBuilder {
 
         const STACK_COUNT_PER_BUFFER: u32 = 32;
         let required_space = max(stack_size, 4096) * STACK_COUNT_PER_BUFFER;
-        let page_size = 4096;
+        let page_size = page_size() as u64;
         let n = (1..26)
-            .find(|n| (1_u32 << n) * 4096_u32 >= required_space)
+            .find(|n| (1_u64 << n) * page_size >= u64::from(required_space))
             .expect("cannot find appropriate page count for given stack size");
-        let page_count: u32 = max(1 << n, 16);
+        let page_count: u64 = max(1 << n, 16);
         // debug!(
         //     "Allocating {} + 1 pages for the ring buffer for PID {} on CPU {}",
         //     page_count, pid, cpu
@@ -391,7 +405,7 @@ impl PerfBuilder {
         }
 
         let buffer = buffer as *mut u8;
-        let size = (page_size * page_count) as u64;
+        let size = page_size * page_count;
 
         let attr_bytes_ptr = &attr as *const PerfEventAttr as *const u8;
         let attr_bytes_len = mem::size_of::<PerfEventAttr>();
@@ -505,7 +519,7 @@ impl EventRefState {
 impl Drop for EventRefState {
     fn drop(&mut self) {
         unsafe {
-            libc::munmap(self.buffer as *mut c_void, (self.size + 4096) as _);
+            libc::munmap(self.buffer as *mut c_void, self.size as usize + page_size());
         }
     }
 }
@@ -549,7 +563,8 @@ impl Drop for EventRef {
 
 impl EventRef {
     pub fn get(&self) -> RawEventRecord<'_> {
-        let buffer = unsafe { slice::from_raw_parts(self.buffer.offset(4096), self.buffer_size) };
+        let buffer =
+            unsafe { slice::from_raw_parts(self.buffer.add(page_size()), self.buffer_size) };
 
         self.event_location.get(buffer, self.parse_info)
     }
