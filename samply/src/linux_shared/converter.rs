@@ -402,11 +402,38 @@ impl<A: Arch> Converter<A> {
             .unresolved_stacks
             .convert_no_kernel(stack.iter().rev().cloned());
         let thread = process.threads.get_thread_by_tid(tid, &mut self.profile);
-        thread.off_cpu_stack = Some(stack_index);
 
         let timestamp_mono = e
             .timestamp
             .expect("Can't handle context switch without time");
+        if self.off_cpu_indicator == Some(OffCpuIndicator::SchedSwitchAndSamples) {
+            // Without switch-in records, we only learn that a thread is running again
+            // from its next sample. But a thread can wake up and block again before
+            // any main event sample hits it. Its sched_switch sample shows that it was
+            // running, so end the previous off-CPU period here. Otherwise that period
+            // would be attributed to this new switch-out's stack.
+            let off_cpu_sample = self
+                .context_switch_handler
+                .handle_on_cpu_sample(timestamp_mono, &mut thread.context_switch_data);
+            if let (Some(off_cpu_sample), Some(off_cpu_stack)) =
+                (off_cpu_sample, thread.off_cpu_stack.take())
+            {
+                let cpu_delta_ns = self
+                    .context_switch_handler
+                    .consume_cpu_delta(&mut thread.context_switch_data);
+                process_off_cpu_sample_group(
+                    off_cpu_sample,
+                    thread.profile_thread,
+                    cpu_delta_ns,
+                    &self.timestamp_converter,
+                    self.off_cpu_weight_per_sample,
+                    off_cpu_stack,
+                    &mut process.unresolved_samples,
+                );
+            }
+        }
+        thread.off_cpu_stack = Some(stack_index);
+
         if self.off_cpu_indicator == Some(OffCpuIndicator::SchedSwitchAndSamples) {
             // Treat this sched_switch sample as a switch-out.
             // Sometimes we have sched_switch samples but no context switch records; for
