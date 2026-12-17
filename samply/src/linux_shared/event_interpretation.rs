@@ -36,13 +36,30 @@ pub struct EventInterpretation {
 
 impl EventInterpretation {
     pub fn divine_from_attrs(attrs: &[AttributeDescription]) -> Self {
-        let main_event_attr_index = 0;
-        let main_event_name = attrs[0]
+        // The main event is the one that produces the regular on-CPU samples. Its
+        // position depends on the order of the `-e` arguments, so prefer an event
+        // that samples, and isn't a tracepoint such as sched:sched_switch.
+        let samples = |attr: &AttributeDescription| {
+            !matches!(attr.attr.sampling_policy, SamplingPolicy::NoSampling)
+                && !matches!(
+                    attr.attr.type_,
+                    PerfEventType::Software(SoftwareCounterType::Dummy)
+                )
+        };
+        let main_event_attr_index = attrs
+            .iter()
+            .position(|attr| {
+                samples(attr) && !matches!(attr.attr.type_, PerfEventType::Tracepoint(_))
+            })
+            .or_else(|| attrs.iter().position(samples))
+            .unwrap_or(0);
+        let main_attr = &attrs[main_event_attr_index];
+        let main_event_name = main_attr
             .name
             .as_deref()
             .unwrap_or("<unnamed event>")
             .to_string();
-        let sampling_is_time_based = match (attrs[0].attr.type_, attrs[0].attr.sampling_policy) {
+        let sampling_is_time_based = match (main_attr.attr.type_, main_attr.attr.sampling_policy) {
             (_, SamplingPolicy::NoSampling) => {
                 panic!("Can only convert profiles with sampled events")
             }
@@ -62,7 +79,11 @@ impl EventInterpretation {
             }
             (_, SamplingPolicy::Period(_)) => None,
         };
-        let have_context_switches = attrs[0].attr.flags.contains(AttrFlags::CONTEXT_SWITCH);
+        // perf sets the CONTEXT_SWITCH flag on one event only, which isn't necessarily
+        // the main event.
+        let have_context_switches = attrs
+            .iter()
+            .any(|attr| attr.attr.flags.contains(AttrFlags::CONTEXT_SWITCH));
         let sched_switch_attr_index = attrs
             .iter()
             .position(|attr_desc| attr_desc.name.as_deref() == Some("sched:sched_switch"));
