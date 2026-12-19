@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use byteorder::LittleEndian;
 use debugid::DebugId;
-use framehop::{Arch, Cache, ExplicitModuleSectionInfo, FrameAddress, Module, Unwinder};
+use framehop::{Arch, Cache, ExplicitModuleSectionInfo, FrameAddress, Module};
 use fxprof_processed_profile::{
     Category, CategoryColor, CategoryHandle, CpuDelta, FrameFlags, LibraryHandle, LibraryInfo,
     Marker, MarkerField, MarkerTiming, PlatformSpecificReferenceTimestamp, Profile,
@@ -37,6 +37,7 @@ use super::injected_jit_object::{correct_bad_perf_jit_so_file, jit_function_name
 use super::kernel_symbols::{kernel_module_build_id, KernelSymbols};
 use super::mmap_range_or_vec::MmapRangeOrVec;
 use super::pe_mappings::{PeMappings, SuspectedPeMapping};
+use super::process::Process;
 use super::processes::Processes;
 use super::rss_stat::{RssStat, MM_ANONPAGES, MM_FILEPAGES, MM_SHMEMPAGES, MM_SWAPENTS};
 use super::svma_file_range::compute_vma_bias;
@@ -262,7 +263,7 @@ impl<A: Arch> Converter<A> {
         let stack = &mut self.stack_scratch;
         Self::get_sample_stack::<C>(
             e,
-            &process.unwinder,
+            process,
             &mut self.cache,
             stack,
             self.fold_recursive_prefix,
@@ -391,7 +392,7 @@ impl<A: Arch> Converter<A> {
         let stack = &mut self.stack_scratch;
         Self::get_sample_stack::<C>(
             e,
-            &process.unwinder,
+            process,
             &mut self.cache,
             stack,
             self.fold_recursive_prefix,
@@ -530,7 +531,7 @@ impl<A: Arch> Converter<A> {
         let stack = &mut self.stack_scratch;
         Self::get_sample_stack::<C>(
             e,
-            &process.unwinder,
+            process,
             &mut self.cache,
             stack,
             self.fold_recursive_prefix,
@@ -581,7 +582,7 @@ impl<A: Arch> Converter<A> {
         let stack = &mut self.stack_scratch;
         Self::get_sample_stack::<C>(
             e,
-            &process.unwinder,
+            process,
             &mut self.cache,
             stack,
             self.fold_recursive_prefix,
@@ -636,7 +637,7 @@ impl<A: Arch> Converter<A> {
     ///    `e.user_regs` and the raw stack bytes in `e.user_stack`.
     fn get_sample_stack<C: ConvertRegs<UnwindRegs = A::UnwindRegs>>(
         e: &SampleRecord,
-        unwinder: &Unwinder<A, MmapRangeOrVec>,
+        process: &Process<A>,
         cache: &mut Cache<A>,
         stack: &mut Vec<StackFrame>,
         fold_recursive_prefix: bool,
@@ -674,7 +675,7 @@ impl<A: Arch> Converter<A> {
         // Append the user stack with the help of DWARF unwinding.
         if let (Some(regs), Some((user_stack, _))) = (&e.user_regs, e.user_stack) {
             let ustack_bytes = RawDataU64::from_raw_data::<LittleEndian>(user_stack);
-            let (pc, sp, regs) = C::convert_regs(regs);
+            let (pc, sp, regs) = C::convert_regs(regs, process.max_known_code_address);
             let mut read_stack = |addr: u64| {
                 // ustack_bytes has the stack bytes starting from the current stack pointer.
                 let offset = addr.checked_sub(sp).ok_or(())?;
@@ -683,7 +684,9 @@ impl<A: Arch> Converter<A> {
             };
 
             // Unwind.
-            let mut frames = unwinder.iter_frames(pc, regs, cache, &mut read_stack);
+            let mut frames = process
+                .unwinder
+                .iter_frames(pc, regs, cache, &mut read_stack);
             loop {
                 let frame = match frames.next() {
                     Ok(Some(frame)) => frame,
