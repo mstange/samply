@@ -1,6 +1,11 @@
-use super::elevated_helper::ElevatedRecordingProps;
+use windows::core::GUID;
 
-pub fn gfx_xperf_args(props: &ElevatedRecordingProps) -> Vec<String> {
+use super::elevated_helper::ElevatedRecordingProps;
+use super::etw_session::EtwProvider;
+
+const DXGKRNL_PROVIDER_GUID: GUID = GUID::from_u128(0x802ec45a_1e99_4b83_9920_87c98277ba9d);
+
+pub fn gfx_providers(props: &ElevatedRecordingProps) -> Vec<EtwProvider> {
     let mut providers = vec![];
 
     if !props.gfx {
@@ -13,8 +18,10 @@ pub fn gfx_xperf_args(props: &ElevatedRecordingProps) -> Vec<String> {
     let level_1_dxgkrnl_keywords = DXGKRNL_BASE_KEYWORD;
 
     if level_1_dxgkrnl_keywords != 0 {
-        providers.push(format!(
-            "Microsoft-Windows-DxgKrnl:0x{level_1_dxgkrnl_keywords:x}:1"
+        providers.push(EtwProvider::new(
+            DXGKRNL_PROVIDER_GUID,
+            level_1_dxgkrnl_keywords,
+            1,
         ));
     }
 

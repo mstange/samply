@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 
 use serde_derive::{Deserialize, Serialize};
 
+use super::etw_session::EtwRecorder;
 use super::utility_process::{
     run_child, UtilityProcess, UtilityProcessChild, UtilityProcessParent, UtilityProcessSession,
 };
-use super::xperf::Xperf;
 use crate::shared::prop_types::{
     CoreClrProfileProps, ProfileCreationProps, RecordingMode, RecordingProps,
 };
@@ -14,8 +14,8 @@ use crate::shared::prop_types::{
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", content = "c")]
 enum ElevatedHelperRequestMsg {
-    StartXperf(ElevatedRecordingProps),
-    StopXperf,
+    StartRecording(ElevatedRecordingProps),
+    StopRecording,
     GetKernelModules,
 }
 
@@ -52,8 +52,8 @@ impl ElevatedRecordingProps {
 #[serde(tag = "t", content = "c")]
 #[allow(clippy::enum_variant_names)]
 enum ElevatedHelperReplyMsg {
-    AckStartXperf,
-    AckStopXperf {
+    AckStartRecording,
+    AckStopRecording {
         kernel_output_file: PathBuf,
         user_output_file: Option<PathBuf>,
     },
@@ -77,46 +77,48 @@ impl ElevatedHelperSession {
         Ok(Self { elevated_session })
     }
 
-    pub fn start_xperf(
+    pub fn start_recording(
         &mut self,
         recording_props: &RecordingProps,
         profile_creation_props: &ProfileCreationProps,
         recording_mode: &RecordingMode,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let xperf_args = ElevatedRecordingProps::from_recording_props(
+        let props = ElevatedRecordingProps::from_recording_props(
             recording_props,
             profile_creation_props,
             recording_mode,
         );
         match self
             .elevated_session
-            .send_msg_and_wait_for_response(ElevatedHelperRequestMsg::StartXperf(xperf_args))
+            .send_msg_and_wait_for_response(ElevatedHelperRequestMsg::StartRecording(props))
         {
             Ok(reply) => match reply {
-                ElevatedHelperReplyMsg::AckStartXperf => Ok(()),
+                ElevatedHelperReplyMsg::AckStartRecording => Ok(()),
                 other_msg => {
-                    Err(format!("Unexpected reply to StartXperf msg: {other_msg:?}").into())
+                    Err(format!("Unexpected reply to StartRecording msg: {other_msg:?}").into())
                 }
             },
             Err(err) => {
-                eprintln!("Could not start xperf: {err}");
+                eprintln!("Could not start recording: {err}");
                 std::process::exit(1);
             }
         }
     }
 
-    pub fn stop_xperf(
+    pub fn stop_recording(
         &mut self,
     ) -> Result<(PathBuf, Option<PathBuf>), Box<dyn Error + Send + Sync>> {
         let reply = self
             .elevated_session
-            .send_msg_and_wait_for_response(ElevatedHelperRequestMsg::StopXperf)?;
+            .send_msg_and_wait_for_response(ElevatedHelperRequestMsg::StopRecording)?;
         match reply {
-            ElevatedHelperReplyMsg::AckStopXperf {
+            ElevatedHelperReplyMsg::AckStopRecording {
                 kernel_output_file,
                 user_output_file,
             } => Ok((kernel_output_file, user_output_file)),
-            other_msg => Err(format!("Unexpected reply to StartXperf msg: {other_msg:?}").into()),
+            other_msg => {
+                Err(format!("Unexpected reply to StopRecording msg: {other_msg:?}").into())
+            }
         }
     }
 
@@ -186,14 +188,14 @@ pub fn expand_full_filename_with_cwd(filename: &Path) -> PathBuf {
 
 struct ElevatedHelperChild {
     output_path: PathBuf,
-    xperf: Xperf,
+    recorder: EtwRecorder,
 }
 
 impl ElevatedHelperChild {
     // Runs in the helper process which has Administrator privileges.
     pub fn new(output_path: PathBuf) -> Self {
         Self {
-            xperf: Xperf::new(),
+            recorder: EtwRecorder::new(),
             output_path,
         }
     }
@@ -206,13 +208,13 @@ impl UtilityProcessChild<ElevatedHelperRequestMsg, ElevatedHelperReplyMsg> for E
         msg: ElevatedHelperRequestMsg,
     ) -> Result<ElevatedHelperReplyMsg, Box<dyn Error + Send + Sync>> {
         match msg {
-            ElevatedHelperRequestMsg::StartXperf(props) => {
-                self.xperf.start_xperf(&self.output_path, &props)?;
-                Ok(ElevatedHelperReplyMsg::AckStartXperf)
+            ElevatedHelperRequestMsg::StartRecording(props) => {
+                self.recorder.start(&self.output_path, &props)?;
+                Ok(ElevatedHelperReplyMsg::AckStartRecording)
             }
-            ElevatedHelperRequestMsg::StopXperf => {
-                let (kernel_output_file, user_output_file) = self.xperf.stop_xperf()?;
-                Ok(ElevatedHelperReplyMsg::AckStopXperf {
+            ElevatedHelperRequestMsg::StopRecording => {
+                let (kernel_output_file, user_output_file) = self.recorder.stop()?;
+                Ok(ElevatedHelperReplyMsg::AckStopRecording {
                     kernel_output_file,
                     user_output_file,
                 })

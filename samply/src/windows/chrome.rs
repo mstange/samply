@@ -1,9 +1,13 @@
 use bitflags::bitflags;
 
+use windows::core::GUID;
+
 use super::elevated_helper::ElevatedRecordingProps;
+use super::etw_session::{EtwProvider, TRACE_LEVEL_VERBOSE};
+use super::firefox::JSCRIPT_PROVIDER_GUID;
 
 // https://source.chromium.org/chromium/chromium/src/+/main:third_party/win_build_output/mc/base/trace_event/etw_manifest/chrome_events_win.h;l=622-623;drc=a9274264bd203626a6530bebae3e7d4eae12c733
-pub const CHROME_PROVIDER_GUID: &str = "d2d578d9-2936-45b6-a09f-30e32715f42d";
+pub const CHROME_PROVIDER_GUID: GUID = GUID::from_u128(0xd2d578d9_2936_45b6_a09f_30e32715f42d);
 
 bitflags! {
     // https://source.chromium.org/chromium/chromium/src/+/main:base/trace_event/trace_event_etw_export_win.cc;l=103;drc=8c29f4a8930c3ccccdf1b66c28fe484cee7c7362
@@ -60,7 +64,7 @@ bitflags! {
     }
 }
 
-pub fn chrome_xperf_args(props: &ElevatedRecordingProps) -> Vec<String> {
+pub fn chrome_providers(props: &ElevatedRecordingProps) -> Vec<EtwProvider> {
     let mut providers = vec![];
 
     if !props.browsers {
@@ -68,14 +72,18 @@ pub fn chrome_xperf_args(props: &ElevatedRecordingProps) -> Vec<String> {
     }
 
     // JIT symbols
-    providers.push("Microsoft-JScript:0x3".to_string());
+    providers.push(EtwProvider::new(
+        JSCRIPT_PROVIDER_GUID,
+        0x3,
+        TRACE_LEVEL_VERBOSE,
+    ));
 
     // UserTiming trace events
     let enabled_keywords = KeywordNames::blink_user_timing;
-    providers.push(format!(
-        "{}:{:#x}",
+    providers.push(EtwProvider::new(
         CHROME_PROVIDER_GUID,
-        enabled_keywords.bits()
+        enabled_keywords.bits(),
+        TRACE_LEVEL_VERBOSE,
     ));
 
     providers

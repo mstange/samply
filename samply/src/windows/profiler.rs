@@ -50,11 +50,11 @@ pub fn run(
         SamplingInterval::from_nanos(1000000), // will be replaced with correct interval from file later
     );
 
-    // Start xperf.
+    // Start the ETW sessions.
     let mut elevated_helper = ElevatedHelperSession::new(recording_props.output_file.clone())
         .unwrap_or_else(|e| panic!("Couldn't start elevated helper process: {e:?}"));
     elevated_helper
-        .start_xperf(&recording_props, &profile_creation_props, &recording_mode)
+        .start_recording(&recording_props, &profile_creation_props, &recording_mode)
         .unwrap();
 
     let included_processes = match recording_mode {
@@ -96,12 +96,12 @@ pub fn run(
 
                 // Wait for the child to exit.
                 //
-                // TODO: Do the child waiting and the xperf control on different threads,
-                // so that we can stop xperf immediately if we receive Ctrl+C. If they're on
+                // TODO: Do the child waiting and the ETW session control on different threads,
+                // so that we can stop the sessions immediately if we receive Ctrl+C. If they're on
                 // the same thread, we might be blocking in wait() for a long time, and the
                 // longer we take to handle Ctrl+C, the higher the chance that the user might
                 // press Ctrl+C again, which would immediately terminate this process and not
-                // give us a chance to stop xperf.
+                // give us a chance to stop the ETW sessions.
                 let exit_status = child.wait().unwrap();
                 if !process_launch_props.ignore_exit_code && !exit_status.success() {
                     eprintln!(
@@ -121,10 +121,10 @@ pub fn run(
         }
     };
 
-    eprintln!("Stopping xperf...");
+    eprintln!("Stopping the ETW sessions...");
 
     let (kernel_output_file, user_output_file) = elevated_helper
-        .stop_xperf()
+        .stop_recording()
         .expect("Should have produced a merged ETL file");
 
     elevated_helper.shutdown();

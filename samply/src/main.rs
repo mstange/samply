@@ -68,7 +68,7 @@ async fn main() {
             do_record_action(record_args, &load_config(config_path)).await
         }
 
-        // Windows-only: elevated helper, to run xperf as an administrator.
+        // Windows-only: elevated helper, to control the ETW sessions as an administrator.
         //
         // We don't have a load_config() call here; in fact we shouldn't put one
         // here because doing so would create a config file if it's not there yet,

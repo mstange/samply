@@ -6,10 +6,13 @@ use fxprof_processed_profile::*;
 use num_derive::FromPrimitive;
 use num_traits::FromPrimitive;
 
+use windows::core::GUID;
+
 use super::elevated_helper::ElevatedRecordingProps;
 use super::etw_reader::event_properties_to_string;
 use super::etw_reader::parser::{Parser, TryParse};
 use super::etw_reader::schema::TypedEvent;
+use super::etw_session::{EtwProvider, TRACE_LEVEL_INFORMATION, TRACE_LEVEL_VERBOSE};
 use crate::shared::prop_types::{CoreClrProfileProps, ProfileCreationProps};
 use crate::windows::profile_context::ProfileContext;
 
@@ -284,7 +287,11 @@ impl<T: Display> Display for DisplayUnknownIfNone<'_, T> {
     }
 }
 
-pub fn coreclr_xperf_args(props: &ElevatedRecordingProps) -> Vec<String> {
+const DOTNET_RUNTIME_PROVIDER_GUID: GUID = GUID::from_u128(0xe13c0d23_ccbc_4e12_931b_d9cc2eee27e4);
+const DOTNET_RUNTIME_RUNDOWN_PROVIDER_GUID: GUID =
+    GUID::from_u128(0xa669021c_c450_4609_a035_5af59af4df18);
+
+pub fn coreclr_providers(props: &ElevatedRecordingProps) -> Vec<EtwProvider> {
     let mut providers = vec![];
 
     if !props.coreclr.any_enabled() {
@@ -323,8 +330,10 @@ pub fn coreclr_xperf_args(props: &ElevatedRecordingProps) -> Vec<String> {
     }
 
     if info_keywords != 0 {
-        providers.push(format!(
-            "Microsoft-Windows-DotNETRuntime:0x{info_keywords:x}:4"
+        providers.push(EtwProvider::new(
+            DOTNET_RUNTIME_PROVIDER_GUID,
+            info_keywords,
+            TRACE_LEVEL_INFORMATION,
         ));
     }
 
@@ -334,14 +343,18 @@ pub fn coreclr_xperf_args(props: &ElevatedRecordingProps) -> Vec<String> {
         // include the method string names (we would have to pull it out based on MethodID,
         // and I'm not sure which events include the mapping -- MethodJittingStarted is also
         // verbose).
-        providers.push(format!(
-            "Microsoft-Windows-DotNETRuntime:0x{verbose_keywords:x}:5"
+        providers.push(EtwProvider::new(
+            DOTNET_RUNTIME_PROVIDER_GUID,
+            verbose_keywords,
+            TRACE_LEVEL_VERBOSE,
         ));
     }
 
     if rundown_verbose_keywords != 0 {
-        providers.push(format!(
-            "Microsoft-Windows-DotNETRuntimeRundown:0x{rundown_verbose_keywords:x}:5"
+        providers.push(EtwProvider::new(
+            DOTNET_RUNTIME_RUNDOWN_PROVIDER_GUID,
+            rundown_verbose_keywords,
+            TRACE_LEVEL_VERBOSE,
         ));
     }
 

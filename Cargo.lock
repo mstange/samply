@@ -2410,7 +2410,7 @@ checksum = "b96d6b6c505282b007a9b009f2aa38b2fd0359b81a0430ceacc60f69ade4c6a0"
 dependencies = [
  "libc",
  "security-framework-sys",
- "which 4.4.2",
+ "which",
  "windows-sys 0.48.0",
 ]
 
@@ -2653,7 +2653,6 @@ dependencies = [
  "toml",
  "uname",
  "uuid",
- "which 8.0.6",
  "wholesym",
  "windows 0.61.3",
  "winver",
@@ -3635,15 +3634,6 @@ dependencies = [
  "home",
  "once_cell",
  "rustix 0.38.44",
-]
-
-[[package]]
-name = "which"
-version = "8.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bae2f2b2b816647a1cab1acc91f5bd20812d53cb344382635ec2181940c8034f"
-dependencies = [
- "libc",
 ]
 
 [[package]]
