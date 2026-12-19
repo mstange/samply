@@ -616,13 +616,19 @@ impl ProfileContext {
             return false;
         }
 
+        if let Some(incl) = &self.included_processes {
+            if incl.excluded_pids.contains(&pid) {
+                return false;
+            }
+        }
+
         // already tracking this process or its parent?
         if self.processes.has(pid) || ppid.is_some_and(|k| self.processes.has(k)) {
             return true;
         }
 
         match &self.included_processes {
-            Some(incl) => incl.should_include(name, pid),
+            Some(incl) => incl.should_include(name, pid, ppid),
             None => true,
         }
     }

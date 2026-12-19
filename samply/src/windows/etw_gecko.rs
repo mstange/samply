@@ -8,10 +8,12 @@ use fxprof_processed_profile::debugid;
 use uuid::Uuid;
 
 use super::coreclr::CoreClrContext;
+use super::etw_reader::etw_types::EventRecord;
 use super::etw_reader::parser::{Address, Parser, TryParse};
 use super::etw_reader::schema::SchemaLocator;
 use super::etw_reader::{
-    add_custom_schemas, event_properties_to_string, open_trace, print_property, GUID,
+    add_custom_schemas, event_properties_to_string, open_realtime_trace, open_trace,
+    print_property, OwnedEventRecord, GUID,
 };
 use super::profile_context::ProfileContext;
 use crate::windows::coreclr;
@@ -30,7 +32,7 @@ pub fn process_etl_files(
     let mut core_clr_context = CoreClrContext::new(context.creation_props());
 
     let result = process_trace(
-        etl_file,
+        TraceSource::File(etl_file),
         context,
         &mut schema_locator,
         &mut core_clr_context,
@@ -43,7 +45,7 @@ pub fn process_etl_files(
 
     for extra_etl_file in extra_etl_filenames {
         let result = process_trace(
-            extra_etl_file,
+            TraceSource::File(extra_etl_file),
             context,
             &mut schema_locator,
             &mut core_clr_context,
@@ -66,8 +68,32 @@ struct PendingImageInfo {
     pdb_path_and_debug_id: Option<(String, DebugId)>,
 }
 
+/// Where the events come from.
+enum TraceSource<'a> {
+    File(&'a Path),
+    RealTime(&'a [&'a str]),
+}
+
+/// Converts the events of the running ETW sessions with these names, until the
+/// sessions stop.
+pub fn process_realtime_sessions(context: &mut ProfileContext, session_names: &[&str]) {
+    let mut schema_locator = SchemaLocator::new();
+    add_custom_schemas(&mut schema_locator);
+    let mut core_clr_context = CoreClrContext::new(context.creation_props());
+
+    let result = process_trace(
+        TraceSource::RealTime(session_names),
+        context,
+        &mut schema_locator,
+        &mut core_clr_context,
+    );
+    if let Err(err) = result {
+        eprintln!("Could not consume the ETW sessions {session_names:?}: {err}");
+    }
+}
+
 fn process_trace(
-    etl_file: &Path,
+    source: TraceSource,
     context: &mut ProfileContext,
     schema_locator: &mut SchemaLocator,
     core_clr_context: &mut CoreClrContext,
@@ -79,7 +105,7 @@ fn process_trace(
     // Cache for Chrome measure names by (tid, traceId).
     let mut measure_name_cache: HashMap<(u32, u64), String> = HashMap::new();
 
-    open_trace(etl_file, |e| {
+    let mut handle_event = |context: &mut ProfileContext, e: &EventRecord| {
         if is_ignored_classic_event(e) {
             return;
         }
@@ -600,13 +626,64 @@ fn process_trace(
                 context.handle_unknown_event(timestamp_raw, tid, task_and_op, text);
             }
         }
-    })
+    };
+
+    match source {
+        TraceSource::File(path) => open_trace(path, |e| handle_event(context, e)),
+        TraceSource::RealTime(session_names) => {
+            // ProcessTrace accepts only one real-time session at a time. Convert
+            // the events of the first (kernel) session as they arrive, and collect
+            // the events of the other sessions on their own threads. Convert those
+            // afterwards, in the same order as when converting ETL files.
+            let (first, others) = session_names
+                .split_first()
+                .expect("Need at least one session");
+            let collectors: Vec<_> = others
+                .iter()
+                .map(|name| {
+                    let name = name.to_string();
+                    std::thread::spawn(move || {
+                        let mut events = Vec::new();
+                        let result = open_realtime_trace(
+                            &name,
+                            |_, _| {},
+                            |e| events.push(OwnedEventRecord::new(e)),
+                        );
+                        if let Err(err) = result {
+                            eprintln!("Could not consume the ETW session \"{name}\": {err}");
+                        }
+                        events
+                    })
+                })
+                .collect();
+
+            let header = std::cell::Cell::new(None);
+            let result = open_realtime_trace(
+                first,
+                |perf_freq, clock_type| header.set(Some((perf_freq, clock_type))),
+                |e| {
+                    if let Some((perf_freq, clock_type)) = header.take() {
+                        let timestamp_raw = e.EventHeader.TimeStamp as u64;
+                        context.handle_header(timestamp_raw, perf_freq, clock_type);
+                    }
+                    handle_event(context, e)
+                },
+            );
+            for collector in collectors {
+                let events = collector.join().expect("The event collector panicked");
+                for mut event in events {
+                    event.with_record(|e| handle_event(context, e));
+                }
+            }
+            result
+        }
+    }
 }
 
 /// Kernel events that samply never uses. Looking up the schema of a classic
 /// (MOF) event class goes through WMI and costs tens of milliseconds the first
 /// time for each class and version, so skip these before the lookup.
-fn is_ignored_classic_event(e: &super::etw_reader::etw_types::EventRecord) -> bool {
+fn is_ignored_classic_event(e: &EventRecord) -> bool {
     const EVENT_HEADER_FLAG_CLASSIC_HEADER: u16 = 0x0100;
     const SYSTEM_CONFIG: u128 = 0x01853a65_418f_4f36_aefc_dc0f1d2fd235;
     const PROCESS: u128 = 0x3d6fa8d0_fe05_11d0_9dda_00c04fd7ba7c;

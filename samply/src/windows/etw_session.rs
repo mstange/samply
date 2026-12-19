@@ -12,8 +12,7 @@ use std::path::{Path, PathBuf};
 
 use windows::core::{GUID, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, ERROR_WMI_INSTANCE_NOT_FOUND, HANDLE, LUID,
-    WIN32_ERROR,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE, LUID, WIN32_ERROR,
 };
 use windows::Win32::Security::{
     AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, SE_SYSTEM_PROFILE_NAME,
@@ -27,7 +26,8 @@ use windows::Win32::System::Diagnostics::Etw::{
     EVENT_TRACE_FLAG, EVENT_TRACE_FLAG_CSWITCH, EVENT_TRACE_FLAG_IMAGE_LOAD,
     EVENT_TRACE_FLAG_PROCESS, EVENT_TRACE_FLAG_PROFILE, EVENT_TRACE_FLAG_SYSTEMCALL,
     EVENT_TRACE_FLAG_THREAD, EVENT_TRACE_FLAG_VIRTUAL_ALLOC, EVENT_TRACE_PROPERTIES,
-    EVENT_TRACE_SYSTEM_LOGGER_MODE, TRACE_PROFILE_INTERVAL, WNODE_FLAG_TRACED_GUID,
+    EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE, TRACE_PROFILE_INTERVAL,
+    WNODE_FLAG_TRACED_GUID,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -70,6 +70,10 @@ const CLOCK_TYPE_QPC: u32 = 1;
 const BUFFER_SIZE_KB: u32 = 1024;
 const MIN_BUFFERS: u32 = 64;
 const MAX_BUFFERS: u32 = 320;
+/// How often ETW hands partly filled buffers to the consumer. Real-time
+/// sessions default to every second, which also writes each partly filled
+/// 1 MB buffer to a kept ETL file and triples its size.
+const FLUSH_TIMER_SECONDS: u32 = 10;
 
 /// The shortest sampling interval Windows accepts, in 100 ns units (8192 Hz).
 const MIN_PROFILE_INTERVAL_100NS: u32 = 1221;
@@ -226,24 +230,29 @@ fn stop_session_by_name(name: &str) -> WIN32_ERROR {
     }
 }
 
-/// Starts a session that writes to `log_file`. If a session with the same name
+/// Starts a session whose events samply consumes in real time, and which also
+/// writes them to `log_file` if one is given. If a session with the same name
 /// is already running, for example because an earlier samply process didn't get
 /// to stop it, stops that session first.
 fn start_session(
     name: &str,
-    log_file: &Path,
+    log_file: Option<&Path>,
     configure: impl Fn(&mut EVENT_TRACE_PROPERTIES),
 ) -> Result<CONTROLTRACE_HANDLE, Box<dyn Error + Send + Sync>> {
     let wide_name = to_wide(name.as_ref());
     let try_start = || {
-        let mut props = TraceProperties::new(Some(log_file));
+        let mut props = TraceProperties::new(log_file);
         let p = &mut props.properties;
         p.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
         p.Wnode.ClientContext = CLOCK_TYPE_QPC;
         p.BufferSize = BUFFER_SIZE_KB;
         p.MinimumBuffers = MIN_BUFFERS;
         p.MaximumBuffers = MAX_BUFFERS;
-        p.LogFileMode = EVENT_TRACE_FILE_MODE_SEQUENTIAL;
+        p.FlushTimer = FLUSH_TIMER_SECONDS;
+        p.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+        if log_file.is_some() {
+            p.LogFileMode |= EVENT_TRACE_FILE_MODE_SEQUENTIAL;
+        }
         configure(p);
 
         let mut handle = CONTROLTRACE_HANDLE::default();
@@ -410,16 +419,53 @@ fn merge_providers(providers: Vec<EtwProvider>) -> Vec<EtwProvider> {
     merged
 }
 
-struct RunningSessions {
-    kernel_etl: PathBuf,
-    user: Option<(CONTROLTRACE_HANDLE, PathBuf)>,
-    kernel: CONTROLTRACE_HANDLE,
-    previous_profile_interval: Option<u32>,
+struct RunningSession {
+    name: &'static str,
+    handle: CONTROLTRACE_HANDLE,
+    log_file: Option<PathBuf>,
+}
+
+impl RunningSession {
+    /// Stops the session. Returns its log file and the number of events and
+    /// real-time buffers it lost.
+    fn stop(self) -> Result<(Option<PathBuf>, u64, u64), Box<dyn Error + Send + Sync>> {
+        let mut props = TraceProperties::new(None);
+        // SAFETY: props is a valid, writable EVENT_TRACE_PROPERTIES.
+        let status = unsafe {
+            ControlTraceW(
+                self.handle,
+                PCWSTR::null(),
+                props.as_mut_ptr(),
+                EVENT_TRACE_CONTROL_STOP,
+            )
+        };
+        check(
+            status,
+            &format!("Stopping the ETW session \"{}\"", self.name),
+        )?;
+        let p = &props.properties;
+        Ok((
+            self.log_file,
+            p.EventsLost.into(),
+            p.RealTimeBuffersLost.into(),
+        ))
+    }
+}
+
+/// What the sessions produced besides the events.
+pub struct StoppedSessions {
+    /// The ETL files that the sessions wrote, if any.
+    pub kernel_etl: Option<PathBuf>,
+    pub user_etl: Option<PathBuf>,
+    pub lost_events: u64,
+    pub lost_buffers: u64,
 }
 
 #[derive(Default)]
 pub struct EtwRecorder {
-    sessions: Option<RunningSessions>,
+    kernel: Option<RunningSession>,
+    user: Option<RunningSession>,
+    previous_profile_interval: Option<u32>,
 }
 
 impl EtwRecorder {
@@ -428,14 +474,18 @@ impl EtwRecorder {
     }
 
     pub fn is_running(&self) -> bool {
-        self.sessions.is_some()
+        self.kernel.is_some()
     }
 
+    /// Starts the sessions and returns their names, for consuming their events
+    /// in real time. If `keep_etl` is true, the sessions also write ETL files
+    /// next to `output_path`.
     pub fn start(
         &mut self,
         output_path: &Path,
         props: &ElevatedRecordingProps,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        keep_etl: bool,
+    ) -> Result<Vec<&'static str>, Box<dyn Error + Send + Sync>> {
         if self.is_running() {
             let _ = self.stop();
         }
@@ -452,36 +502,35 @@ impl EtwRecorder {
         let interval_100ns = (props.interval_nanos / 100)
             .clamp(MIN_PROFILE_INTERVAL_100NS as u64, u32::MAX as u64)
             as u32;
-        let previous_profile_interval = if props.vm_hack {
-            None
-        } else {
+        if !props.vm_hack {
             enable_system_profile_privilege()?;
-            let previous = query_profile_interval();
+            self.previous_profile_interval = query_profile_interval();
             set_profile_interval(interval_100ns)?;
-            previous
-        };
-
-        let kernel_etl = companion_file_path(output_path, "kernel.etl");
-        let kernel = start_session(KERNEL_SESSION_NAME, &kernel_etl, |p| {
-            p.Wnode.Guid = KERNEL_SESSION_GUID;
-            p.LogFileMode |= EVENT_TRACE_SYSTEM_LOGGER_MODE;
-            p.EnableFlags = config.enable_flags;
-        })?;
-        let mut sessions = RunningSessions {
-            kernel_etl,
-            user: None,
-            kernel,
-            previous_profile_interval,
-        };
+        }
 
         let result = (|| {
+            let kernel_etl = keep_etl.then(|| companion_file_path(output_path, "kernel.etl"));
+            let kernel = start_session(KERNEL_SESSION_NAME, kernel_etl.as_deref(), |p| {
+                p.Wnode.Guid = KERNEL_SESSION_GUID;
+                p.LogFileMode |= EVENT_TRACE_SYSTEM_LOGGER_MODE;
+                p.EnableFlags = config.enable_flags;
+            })?;
+            self.kernel = Some(RunningSession {
+                name: KERNEL_SESSION_NAME,
+                handle: kernel,
+                log_file: kernel_etl,
+            });
             set_group_masks(kernel, &config.group_masks)?;
             set_stack_tracing(kernel, &config.stacks)?;
 
             if !providers.is_empty() {
-                let user_etl = companion_file_path(output_path, "user.etl");
-                let user = start_session(USER_SESSION_NAME, &user_etl, |_| {})?;
-                sessions.user = Some((user, user_etl));
+                let user_etl = keep_etl.then(|| companion_file_path(output_path, "user.etl"));
+                let user = start_session(USER_SESSION_NAME, user_etl.as_deref(), |_| {})?;
+                self.user = Some(RunningSession {
+                    name: USER_SESSION_NAME,
+                    handle: user,
+                    log_file: user_etl,
+                });
                 for provider in &providers {
                     enable_provider(user, provider, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0)?;
                 }
@@ -489,66 +538,38 @@ impl EtwRecorder {
             Ok(())
         })();
 
-        self.sessions = Some(sessions);
         if let Err(e) = result {
             let _ = self.stop();
             return Err(e);
         }
 
         eprintln!("ETW sessions running...");
-        Ok(())
+        Ok([&self.kernel, &self.user]
+            .into_iter()
+            .flatten()
+            .map(|s| s.name)
+            .collect())
     }
 
-    pub fn stop(&mut self) -> Result<(PathBuf, Option<PathBuf>), Box<dyn Error + Send + Sync>> {
-        let sessions = self
-            .sessions
-            .take()
-            .ok_or("The ETW sessions weren't running, can't stop them")?;
+    /// Stops the sessions. Real-time consumers see the end of the event stream
+    /// once the remaining buffers have been delivered.
+    pub fn stop(&mut self) -> Result<StoppedSessions, Box<dyn Error + Send + Sync>> {
+        let user_result = self.user.take().map(RunningSession::stop).transpose();
+        let kernel_result = self.kernel.take().map(RunningSession::stop).transpose();
 
-        let mut kernel_props = TraceProperties::new(None);
-        // SAFETY: kernel_props is a valid, writable EVENT_TRACE_PROPERTIES.
-        let kernel_status = unsafe {
-            ControlTraceW(
-                sessions.kernel,
-                PCWSTR::null(),
-                kernel_props.as_mut_ptr(),
-                EVENT_TRACE_CONTROL_STOP,
-            )
-        };
-        let user_etl = match sessions.user {
-            Some((user, user_etl)) => {
-                let mut user_props = TraceProperties::new(None);
-                // SAFETY: user_props is a valid, writable EVENT_TRACE_PROPERTIES.
-                let user_status = unsafe {
-                    ControlTraceW(
-                        user,
-                        PCWSTR::null(),
-                        user_props.as_mut_ptr(),
-                        EVENT_TRACE_CONTROL_STOP,
-                    )
-                };
-                if user_status != ERROR_SUCCESS && user_status != ERROR_WMI_INSTANCE_NOT_FOUND {
-                    eprintln!(
-                        "Stopping the ETW session \"{USER_SESSION_NAME}\" failed: {}",
-                        windows::core::Error::from(user_status.to_hresult())
-                    );
-                }
-                let lost = user_props.properties.EventsLost;
-                if lost != 0 {
-                    eprintln!("The user session lost {lost} events.");
-                }
-                Some(user_etl)
-            }
-            None => None,
-        };
-
-        if let Some(interval) = sessions.previous_profile_interval {
+        if let Some(interval) = self.previous_profile_interval.take() {
             let _ = set_profile_interval(interval);
         }
 
-        check(kernel_status, "Stopping the kernel ETW session")?;
-        eprintln!("ETW sessions stopped.");
-        Ok((sessions.kernel_etl, user_etl))
+        let (kernel_etl, kernel_lost_events, kernel_lost_buffers) =
+            kernel_result?.unwrap_or_default();
+        let (user_etl, user_lost_events, user_lost_buffers) = user_result?.unwrap_or_default();
+        Ok(StoppedSessions {
+            kernel_etl,
+            user_etl,
+            lost_events: kernel_lost_events + user_lost_events,
+            lost_buffers: kernel_lost_buffers + user_lost_buffers,
+        })
     }
 }
 

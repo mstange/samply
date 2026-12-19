@@ -1,10 +1,6 @@
 use std::os::windows::process::ExitStatusExt;
 use std::process::ExitStatus;
 
-use fxprof_processed_profile::{Profile, ReferenceTimestamp, SamplingInterval};
-
-use super::etw_gecko;
-use super::profile_context::ProfileContext;
 use crate::shared::ctrl_c::CtrlC;
 use crate::shared::included_processes::IncludedProcesses;
 use crate::shared::prop_types::{ProfileCreationProps, RecordingMode, RecordingProps};
@@ -36,28 +32,46 @@ use crate::windows::elevated_helper::ElevatedHelperSession;
 //     a fully up to date .mof.
 //   - There are some more complex StackWalk events (see etw.rs for info) but I haven't seen them.
 
+/// Records a profile and saves it to `recording_props.output_file`. The elevated
+/// helper converts the events into a profile while the recording runs, and saves
+/// it when the recording stops.
 pub fn run(
     recording_mode: RecordingMode,
     recording_props: RecordingProps,
     profile_creation_props: ProfileCreationProps,
-) -> Result<(Profile, ExitStatus), i32> {
-    let timebase = std::time::SystemTime::now();
-    let timebase = ReferenceTimestamp::from_system_time(timebase);
+) -> Result<ExitStatus, i32> {
+    let included_processes = match &recording_mode {
+        RecordingMode::All => None,
+        RecordingMode::Pid(pid) => Some(IncludedProcesses {
+            pids: vec![*pid],
+            ..Default::default()
+        }),
+        // The launched processes are children of this process. Their process IDs
+        // aren't known yet when the recording starts.
+        RecordingMode::Launch(_) => Some(IncludedProcesses {
+            children_of: vec![std::process::id()],
+            ..Default::default()
+        }),
+    };
 
-    let profile = Profile::new(
-        profile_creation_props.profile_name(),
-        timebase,
-        SamplingInterval::from_nanos(1000000), // will be replaced with correct interval from file later
-    );
+    let arch = profile_creation_props
+        .override_arch
+        .clone()
+        .unwrap_or(get_native_arch().to_string());
 
-    // Start the ETW sessions.
     let mut elevated_helper = ElevatedHelperSession::new(recording_props.output_file.clone())
         .unwrap_or_else(|e| panic!("Couldn't start elevated helper process: {e:?}"));
     elevated_helper
-        .start_recording(&recording_props, &profile_creation_props, &recording_mode)
+        .start_recording(
+            &recording_props,
+            &profile_creation_props,
+            &recording_mode,
+            included_processes,
+            &arch,
+        )
         .unwrap();
 
-    let included_processes = match recording_mode {
+    match recording_mode {
         RecordingMode::All => {
             let ctrl_c_receiver = CtrlC::observe_oneshot();
             eprintln!("Profiling all processes...");
@@ -65,7 +79,6 @@ pub fn run(
             // TODO: Respect recording_props.time_limit, if specified
             // Wait for Ctrl+C.
             let _ = ctrl_c_receiver.blocking_recv();
-            None
         }
         RecordingMode::Pid(pid) => {
             let ctrl_c_receiver = CtrlC::observe_oneshot();
@@ -75,24 +88,17 @@ pub fn run(
             // TODO: Respect recording_props.time_limit, if specified
             // Wait for Ctrl+C.
             let _ = ctrl_c_receiver.blocking_recv();
-            Some(IncludedProcesses {
-                name_substrings: Vec::new(),
-                pids: vec![pid],
-            })
         }
         RecordingMode::Launch(process_launch_props) => {
             // Ignore Ctrl+C while the subcommand is running. The signal still reaches the process
             // under observation while we continue to record it.
             let mut ctrl_c_receiver = CtrlC::observe_oneshot();
 
-            let mut pids = Vec::new();
             for _ in 0..process_launch_props.iteration_count {
                 let mut child = std::process::Command::new(&process_launch_props.command_name);
                 child.args(&process_launch_props.args);
                 child.envs(process_launch_props.env_vars.iter().map(|(k, v)| (k, v)));
                 let mut child = child.spawn().unwrap();
-
-                pids.push(child.id());
 
                 // Wait for the child to exit.
                 //
@@ -113,71 +119,22 @@ pub fn run(
 
             // The launched subprocess is done. From now on, we want to terminate if the user presses Ctrl+C.
             ctrl_c_receiver.close();
-
-            Some(IncludedProcesses {
-                name_substrings: Vec::new(),
-                pids,
-            })
         }
-    };
+    }
 
-    eprintln!("Stopping the ETW sessions...");
+    eprintln!("Stopping the ETW sessions and finishing the profile...");
 
-    let (kernel_output_file, user_output_file) = elevated_helper
+    let (kernel_etl, user_etl) = elevated_helper
         .stop_recording()
-        .expect("Should have produced a merged ETL file");
+        .expect("The elevated helper should have saved the profile");
 
     elevated_helper.shutdown();
 
-    eprintln!("Processing ETL trace...");
-
-    let arch = profile_creation_props
-        .override_arch
-        .clone()
-        .unwrap_or(get_native_arch().to_string());
-
-    let mut context = ProfileContext::new(
-        profile,
-        &arch,
-        included_processes,
-        profile_creation_props,
-        None,
-    );
-    let extra_etls = match &user_output_file {
-        Some(user_etl) => vec![user_etl.clone()],
-        None => Vec::new(),
-    };
-    etw_gecko::process_etl_files(&mut context, &kernel_output_file, &extra_etls);
-
-    if let Some(win_version) = winver::WindowsVersion::detect() {
-        context.set_os_name(&format!("Windows {win_version}"))
+    for etl in [kernel_etl, user_etl].into_iter().flatten() {
+        eprintln!("ETL path: {}", etl.display());
     }
 
-    let profile = context.finish();
-
-    if !recording_props.keep_etl {
-        std::fs::remove_file(&kernel_output_file).unwrap_or_else(|_| {
-            panic!(
-                "Failed to delete ETL file {:?}",
-                kernel_output_file.to_str().unwrap()
-            )
-        });
-        if let Some(user_output_file) = &user_output_file {
-            std::fs::remove_file(user_output_file).unwrap_or_else(|_| {
-                panic!(
-                    "Failed to delete ETL file {:?}",
-                    user_output_file.to_str().unwrap()
-                )
-            });
-        }
-    } else {
-        eprintln!("ETL path: {}", kernel_output_file.to_str().unwrap());
-        if let Some(user_output_file) = &user_output_file {
-            eprintln!("User ETL path: {}", user_output_file.to_str().unwrap());
-        }
-    }
-
-    Ok((profile, ExitStatus::from_raw(0)))
+    Ok(ExitStatus::from_raw(0))
 }
 
 #[cfg(target_arch = "x86")]

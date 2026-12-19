@@ -1,8 +1,9 @@
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Read};
 use std::path::Path;
 
+use flate2::read::GzDecoder;
 use flate2::{Compression, GzBuilder};
 use fxprof_processed_profile::{Profile, ProfileFormat};
 
@@ -42,4 +43,19 @@ pub fn save_profile_to_file(profile: &Profile, output_path: &Path) -> std::io::R
         profile.to_writer(writer, format)?;
     }
     Ok(())
+}
+
+/// Reads a profile that [`save_profile_to_file`] saved, with this version of
+/// samply.
+#[allow(dead_code)] // Only used on Windows
+pub fn load_profile_from_file(path: &Path) -> std::io::Result<Profile> {
+    let bytes = std::fs::read(path)?;
+    let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
+        let mut decompressed = Vec::new();
+        GzDecoder::new(&bytes[..]).read_to_end(&mut decompressed)?;
+        decompressed
+    } else {
+        bytes
+    };
+    Profile::from_slice(&bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }

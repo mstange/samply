@@ -93,6 +93,100 @@ pub fn open_trace<F: FnMut(&EventRecord)>(
         .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))
 }
 
+/// Consumes the events of the running session with this name, until it stops.
+///
+/// Real-time consumers don't receive the EventTrace header event that starts an
+/// ETL file. Instead, `on_header` is called with the timestamp frequency and the
+/// clock type of the session, before any events are delivered.
+pub fn open_realtime_trace<H: FnOnce(u64, u32), F: FnMut(&EventRecord)>(
+    session_name: &str,
+    on_header: H,
+    mut callback: F,
+) -> Result<(), std::io::Error> {
+    let mut cb: &mut dyn FnMut(&EventRecord) = &mut callback;
+    let name = HSTRING::from(session_name);
+    let mut log_file = EventTraceLogfile::default();
+    log_file.0.LoggerName = PWSTR(name.as_ptr() as *mut _);
+    log_file.0.Anonymous1.ProcessTraceMode = Etw::PROCESS_TRACE_MODE_REAL_TIME
+        | Etw::PROCESS_TRACE_MODE_EVENT_RECORD
+        | Etw::PROCESS_TRACE_MODE_RAW_TIMESTAMP;
+    log_file.0.Context = unsafe { std::mem::transmute(&mut cb) };
+    log_file.0.Anonymous2.EventRecordCallback = Some(trace_callback_thunk);
+    let handle = unsafe { Etw::OpenTraceW(&mut *log_file) };
+    if handle.Value == INVALID_TRACE_HANDLE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // OpenTraceW has filled in the header.
+    let header = &log_file.0.LogfileHeader;
+    on_header(header.PerfFreq as u64, header.ReservedFlags);
+    let result = unsafe { Etw::ProcessTrace(&[handle], None, None) };
+    let _ = unsafe { Etw::CloseTrace(handle) };
+    result
+        .ok()
+        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))
+}
+
+/// A copy of an event, which stays valid after the ETW callback has returned.
+pub struct OwnedEventRecord {
+    record: Etw::EVENT_RECORD,
+    user_data: Vec<u8>,
+    extended_data: Vec<Etw::EVENT_HEADER_EXTENDED_DATA_ITEM>,
+    extended_data_buffers: Vec<Vec<u8>>,
+}
+
+// SAFETY: The raw pointers in `record` are only dereferenced through
+// `with_record`, which points them at buffers that this struct owns.
+unsafe impl Send for OwnedEventRecord {}
+
+impl OwnedEventRecord {
+    pub fn new(event: &EventRecord) -> Self {
+        let user_data = event.user_buffer().to_vec();
+        let items: &[Etw::EVENT_HEADER_EXTENDED_DATA_ITEM] =
+            if event.ExtendedDataCount == 0 || event.ExtendedData.is_null() {
+                &[]
+            } else {
+                // SAFETY: ETW guarantees ExtendedDataCount valid items.
+                unsafe {
+                    std::slice::from_raw_parts(event.ExtendedData, event.ExtendedDataCount as usize)
+                }
+            };
+        let extended_data_buffers = items
+            .iter()
+            .map(|item| {
+                // SAFETY: Each item points at DataSize valid bytes.
+                unsafe {
+                    std::slice::from_raw_parts(item.DataPtr as *const u8, item.DataSize as usize)
+                }
+                .to_vec()
+            })
+            .collect();
+        let mut record: Etw::EVENT_RECORD = **event;
+        record.UserContext = std::ptr::null_mut();
+        Self {
+            record,
+            user_data,
+            extended_data: items.to_vec(),
+            extended_data_buffers,
+        }
+    }
+
+    /// Calls `f` with an EventRecord whose pointers refer to the copied data.
+    pub fn with_record<R>(&mut self, f: impl FnOnce(&EventRecord) -> R) -> R {
+        for (item, buffer) in self
+            .extended_data
+            .iter_mut()
+            .zip(&self.extended_data_buffers)
+        {
+            item.DataPtr = buffer.as_ptr() as u64;
+        }
+        self.record.ExtendedData = self.extended_data.as_mut_ptr();
+        self.record.UserData = self.user_data.as_mut_ptr().cast();
+        // SAFETY: EventRecord is a repr(transparent) wrapper around EVENT_RECORD.
+        let event = unsafe { &*(&self.record as *const Etw::EVENT_RECORD as *const EventRecord) };
+        f(event)
+    }
+}
+
 /// Complete Trace Properties struct
 ///
 /// The [EventTraceProperties] struct contains the information about a tracing session, this struct

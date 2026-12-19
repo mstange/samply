@@ -17,6 +17,7 @@
  - Linux: Add support for LoongArch64, both for recording and for importing `perf.data` files.
  - Windows: The Microsoft Symbol Server is enabled by default in the generated config file, so system library symbols work without `--windows-symbol-server`.
  - Windows: Recording no longer needs `xperf` or the Windows Performance Toolkit. samply now starts and stops the ETW sessions itself.
+ - Windows: samply converts the events into a profile while recording, so the profile is ready sooner after the recording stops. ETL files are only written with `--keep-etl`.
 
 ### Fixes
 

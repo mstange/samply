@@ -421,6 +421,7 @@ impl ImportArgs {
             (names, pids) => Some(IncludedProcesses {
                 name_substrings: names.clone().unwrap_or_default(),
                 pids: pids.clone().unwrap_or_default(),
+                ..Default::default()
             }),
         }
     }

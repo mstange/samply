@@ -42,6 +42,8 @@ use profile_store::{companion_file_path, ProfileDir, ProfileStore, PROFILE_FILE_
 use server::{start_server, RunningServerInfo, ServerProps};
 use shared::presymbolicate::get_presymbolicate_info;
 use shared::prop_types::{ImportProps, SymbolProps};
+#[cfg(target_os = "windows")]
+use shared::save_profile::load_profile_from_file;
 use shared::save_profile::save_profile_to_file;
 use symbols::create_symbol_manager_and_quota_manager;
 
@@ -238,22 +240,61 @@ async fn do_record_action(record_args: cli::RecordArgs, config: &Config) {
     );
     let recording_props = record_args.recording_props(output_path.clone());
 
-    let (mut profile, exit_status) =
-        profiler::run(recording_mode, recording_props, profile_creation_props).unwrap_or_else(
-            |err| {
+    // On Windows, the elevated helper converts the events while recording and
+    // saves the profile itself.
+    #[cfg(target_os = "windows")]
+    {
+        let exit_status = profiler::run(recording_mode, recording_props, profile_creation_props)
+            .unwrap_or_else(|err| {
                 eprintln!("Encountered an error during profiling: {err:?}");
                 std::process::exit(1);
-            },
-        );
-
-    if presymbolicate {
-        eprintln!("Symbolicating...");
-        let symbol_info = get_presymbolicate_info(&profile, symbol_props.clone()).await;
-        profile = profile.make_symbolicated_profile(&symbol_info);
-        profile.set_symbolicated(true);
+            });
+        if presymbolicate {
+            eprintln!("Symbolicating...");
+            let mut profile = load_profile_from_file(&output_path).expect("Couldn't read profile");
+            let symbol_info = get_presymbolicate_info(&profile, symbol_props.clone()).await;
+            profile = profile.make_symbolicated_profile(&symbol_info);
+            profile.set_symbolicated(true);
+            save_profile_to_file(&profile, &output_path).expect("Couldn't write JSON");
+        }
+        finish_recorded_profile(&record_args, config, output_path, profile_dir, symbol_props).await;
+        std::process::exit(exit_code_for_command_status(exit_status));
     }
 
-    save_profile_to_file(&profile, &output_path).expect("Couldn't write JSON");
+    #[cfg(not(target_os = "windows"))]
+    {
+        let (mut profile, exit_status) =
+            profiler::run(recording_mode, recording_props, profile_creation_props).unwrap_or_else(
+                |err| {
+                    eprintln!("Encountered an error during profiling: {err:?}");
+                    std::process::exit(1);
+                },
+            );
+
+        if presymbolicate {
+            eprintln!("Symbolicating...");
+            let symbol_info = get_presymbolicate_info(&profile, symbol_props.clone()).await;
+            profile = profile.make_symbolicated_profile(&symbol_info);
+            profile.set_symbolicated(true);
+        }
+
+        save_profile_to_file(&profile, &output_path).expect("Couldn't write JSON");
+        // Drop the profile so that it doesn't take up memory while the server is running.
+        drop(profile);
+        finish_recorded_profile(&record_args, config, output_path, profile_dir, symbol_props).await;
+        std::process::exit(exit_code_for_command_status(exit_status));
+    }
+}
+
+/// Registers the saved profile with the profile store and serves it, unless
+/// --save-only was given.
+async fn finish_recorded_profile(
+    record_args: &cli::RecordArgs,
+    config: &Config,
+    output_path: PathBuf,
+    profile_dir: Option<ProfileDir>,
+    symbol_props: SymbolProps,
+) {
     eprintln!("Saved profile to {}", output_path.display());
     let store = open_profile_store(profile_dir, &config.profiles);
     if let Some(store) = &store {
@@ -268,9 +309,6 @@ async fn do_record_action(record_args: cli::RecordArgs, config: &Config) {
         }
     }
 
-    // Drop the profile so that it doesn't take up memory while the server is running.
-    drop(profile);
-
     // then fire up the server for the profiler front end, if not save-only
     if let Some(server_props) = record_args.server_props() {
         let result = serve_profile(&output_path, server_props, symbol_props).await;
@@ -280,8 +318,6 @@ async fn do_record_action(record_args: cli::RecordArgs, config: &Config) {
     if let Some(store) = store {
         store.finish().await;
     }
-
-    std::process::exit(exit_code_for_command_status(exit_status));
 }
 
 /// The exit code samply exits with after the profiled command ended with

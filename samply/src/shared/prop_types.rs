@@ -68,7 +68,7 @@ impl RecordingMode {
 
 /// Properties which are meaningful both for recording a profile and
 /// for converting a perf.data / ETL file to a profile.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileCreationProps {
     pub profile_name: Option<String>,
     pub fallback_profile_name: String,
