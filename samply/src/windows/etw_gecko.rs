@@ -80,6 +80,9 @@ fn process_trace(
     let mut measure_name_cache: HashMap<(u32, u64), String> = HashMap::new();
 
     open_trace(etl_file, |e| {
+        if is_ignored_classic_event(e) {
+            return;
+        }
         let Ok(s) = schema_locator.event_schema(e) else {
             return;
         };
@@ -598,4 +601,29 @@ fn process_trace(
             }
         }
     })
+}
+
+/// Kernel events that samply never uses. Looking up the schema of a classic
+/// (MOF) event class goes through WMI and costs tens of milliseconds the first
+/// time for each class and version, so skip these before the lookup.
+fn is_ignored_classic_event(e: &super::etw_reader::etw_types::EventRecord) -> bool {
+    const EVENT_HEADER_FLAG_CLASSIC_HEADER: u16 = 0x0100;
+    const SYSTEM_CONFIG: u128 = 0x01853a65_418f_4f36_aefc_dc0f1d2fd235;
+    const PROCESS: u128 = 0x3d6fa8d0_fe05_11d0_9dda_00c04fd7ba7c;
+    const IMAGE: u128 = 0x2cb15d1d_5fc1_11d2_abe1_00a0c911f518;
+    const PROCESS_TERMINATE: u8 = 11;
+    const PROCESS_DEFUNCT: u8 = 39;
+    const IMAGE_KERNEL_BASE: u8 = 33;
+
+    let header = &e.EventHeader;
+    if header.Flags & EVENT_HEADER_FLAG_CLASSIC_HEADER == 0 {
+        return false;
+    }
+    let opcode = header.EventDescriptor.Opcode;
+    match header.ProviderId.to_u128() {
+        SYSTEM_CONFIG => true,
+        PROCESS => matches!(opcode, PROCESS_TERMINATE | PROCESS_DEFUNCT),
+        IMAGE => opcode == IMAGE_KERNEL_BASE,
+        _ => false,
+    }
 }
