@@ -110,8 +110,7 @@ impl Sampler {
             &mut profile,
             process_recycler.as_mut(),
             self.profile_creation_props.clone(),
-        )
-        .expect("couldn't create root TaskProfiler");
+        )?;
 
         let mut process_sample_datas = Vec::new();
         let mut stack_scratch_buffer = Vec::new();
@@ -256,4 +255,32 @@ fn get_macos_name_and_version() -> Option<String> {
         product_user_visible_version,
     } = plist::from_file("/System/Library/CoreServices/SystemVersion.plist").ok()?;
     Some(format!("{product_name} {product_user_visible_version}"))
+}
+
+#[test]
+fn root_task_init_error_is_returned_to_profiler() {
+    use crate::cli::{Action, Opt};
+    use clap::Parser;
+
+    let Action::Record(args) = Opt::parse_from(["samply", "record", "./empty"]).action else {
+        unreachable!();
+    };
+    let (sender, receiver) = crossbeam_channel::unbounded();
+    // An unusable task port makes initialization fail deterministically, without
+    // racing a short-lived target against the sampler thread.
+    sender
+        .send(TaskInitOrShutdown::TaskInit(TaskInit {
+            start_time_mono: get_monotonic_timestamp(),
+            task: mach2::port::MACH_PORT_NULL,
+            pid: 0,
+            path_receiver: crossbeam_channel::never(),
+        }))
+        .unwrap();
+    let sampler = Sampler::new(
+        receiver,
+        args.recording_props("profile.json".into()),
+        args.profile_creation_props(),
+    );
+
+    assert!(matches!(sampler.run(), Err(SamplingError::Ignorable(..))));
 }
