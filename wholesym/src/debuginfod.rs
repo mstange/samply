@@ -47,54 +47,53 @@ impl DebuginfodDownloader {
         mut servers_and_caches: Vec<(String, PathBuf)>,
         downloader: Option<Arc<Downloader>>,
     ) -> Self {
-        let debuginfod_test_result = std::process::Command::new(OFFICIAL_DEBUGINFOD_BINARY)
+        // Use status() rather than spawn() so that we wait for the child to exit.
+        // Otherwise it would stay around as a zombie process until samply exits.
+        let is_debuginfod_installed = std::process::Command::new(OFFICIAL_DEBUGINFOD_BINARY)
             .arg("--version")
+            .stdin(Stdio::null())
             .stderr(Stdio::null())
             .stdout(Stdio::null())
-            .spawn();
+            .status()
+            .is_ok_and(|status| status.success());
         let mut debuginfod_urls: Vec<String> = std::env::var("DEBUGINFOD_URLS")
             .unwrap_or_default()
             .split_ascii_whitespace()
             .flat_map(String::from_str)
             .collect();
 
-        match debuginfod_test_result {
-            Ok(_) => {
-                for (server, _) in servers_and_caches {
-                    if !debuginfod_urls.contains(&server) {
-                        debuginfod_urls.push(server);
-                    }
+        if is_debuginfod_installed {
+            for (server, _) in servers_and_caches {
+                if !debuginfod_urls.contains(&server) {
+                    debuginfod_urls.push(server);
                 }
-                Self(DebuginfodDownloaderInner::Official(
-                    OfficialDebuginfodDownloader {
-                        all_urls: debuginfod_urls,
-                        observer: None,
-                    },
-                ))
             }
-            Err(_) => {
-                if let Some(cache_dir) = debuginfod_cache_dir_if_not_installed {
-                    if !debuginfod_urls.is_empty() {
-                        let mut servers_from_env = Vec::new();
-                        for url in debuginfod_urls {
-                            servers_from_env.push((url.to_string(), cache_dir.clone()));
-                        }
-                        let extra_servers =
-                            std::mem::replace(&mut servers_and_caches, servers_from_env);
-                        servers_and_caches.extend(extra_servers);
-                    }
-                }
+            return Self(DebuginfodDownloaderInner::Official(
+                OfficialDebuginfodDownloader {
+                    all_urls: debuginfod_urls,
+                    observer: None,
+                },
+            ));
+        }
 
-                println!("debuginfod builtin");
-                Self(DebuginfodDownloaderInner::Manual(
-                    ManualDebuginfodDownloader {
-                        servers_and_caches,
-                        observer: None,
-                        downloader: downloader.unwrap_or_default(),
-                    },
-                ))
+        if let Some(cache_dir) = debuginfod_cache_dir_if_not_installed {
+            if !debuginfod_urls.is_empty() {
+                let mut servers_from_env = Vec::new();
+                for url in debuginfod_urls {
+                    servers_from_env.push((url.to_string(), cache_dir.clone()));
+                }
+                let extra_servers = std::mem::replace(&mut servers_and_caches, servers_from_env);
+                servers_and_caches.extend(extra_servers);
             }
         }
+
+        Self(DebuginfodDownloaderInner::Manual(
+            ManualDebuginfodDownloader {
+                servers_and_caches,
+                observer: None,
+                downloader: downloader.unwrap_or_default(),
+            },
+        ))
     }
 
     #[allow(unused)]
