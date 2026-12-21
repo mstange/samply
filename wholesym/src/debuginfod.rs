@@ -457,6 +457,10 @@ impl ManualDebuginfodDownloader {
         buildid: &str,
         file_type: DebuginfodRequestType,
     ) -> Option<PathBuf> {
+        if matches!(file_type, DebuginfodRequestType::Source(_)) {
+            // Source files are not supported yet, see get_file.
+            return None;
+        }
         for (_server_base_url, cache_dir) in &self.servers_and_caches {
             let cached_file_path = cache_dir.join(buildid).join(file_type.subcommand());
             if self.check_file_exists(&cached_file_path).await {
@@ -474,6 +478,11 @@ impl ManualDebuginfodDownloader {
         buildid: &str,
         file_type: DebuginfodRequestType,
     ) -> Option<PathBuf> {
+        if matches!(file_type, DebuginfodRequestType::Source(_)) {
+            // Source files are not supported yet. When we implement this, think about
+            // caching (contents, headers, absence, expiry) and path escaping.
+            return None;
+        }
         if let Some(f) = self.get_file_only_cached(buildid, file_type.clone()).await {
             return Some(f);
         }
@@ -499,13 +508,7 @@ impl ManualDebuginfodDownloader {
         let subcommand = file_type.subcommand();
         let dest_path = cache_dir.join(buildid).join(subcommand);
         let server_base_url = server_base_url.trim_end_matches('/');
-        let mut url = format!("{server_base_url}/buildid/{buildid}/{subcommand}");
-
-        if let DebuginfodRequestType::Source(source_file) = file_type {
-            // debuginfod source file request example:
-            // <base_url>/buildid/<buildid>/source/usr/src/debug/glibc/glibc/csu/../csu/libc-start.c
-            url += &source_file;
-        }
+        let url = format!("{server_base_url}/buildid/{buildid}/{subcommand}");
 
         let download = self
             .downloader
