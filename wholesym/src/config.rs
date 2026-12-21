@@ -144,7 +144,14 @@ impl SymbolManagerConfig {
         self
     }
 
-    /// When debuginfod-find is not found in $PATH, you need to specify a custom cache directory with `debuginfod_cache_dir_if_not_installed`.
+    /// Whether debuginfod should be used, i.e. whether the servers in the `DEBUGINFOD_URLS`
+    /// environment variable should be queried. Defaults to `false`, even if
+    /// `DEBUGINFOD_URLS` is set.
+    ///
+    /// If `debuginfod-find` is found in `$PATH`, it is used for the requests, and it
+    /// manages its own cache. Otherwise, wholesym's built-in client is used, which only
+    /// queries the `DEBUGINFOD_URLS` servers if a cache directory has been specified with
+    /// `debuginfod_cache_dir_if_not_installed`.
     pub fn use_debuginfod(mut self, flag: bool) -> Self {
         self.use_debuginfod = flag;
         self

@@ -97,7 +97,8 @@ pub struct SymbolsConfig {
     pub breakpad_symbol_cache: Option<PathBuf>,
     /// Same as `--simpleperf-binary-cache`.
     pub simpleperf_binary_cache: Option<PathBuf>,
-    /// Look up symbols via debuginfod. Also enabled by the `SAMPLY_USE_DEBUGINFOD` env var.
+    /// Look up symbols and source files via the debuginfod servers in the
+    /// `DEBUGINFOD_URLS` env var. Defaults to true.
     pub use_debuginfod: bool,
     /// Respect the `_NT_SYMBOL_PATH` environment variable.
     pub respect_nt_symbol_path: bool,
@@ -117,7 +118,7 @@ impl Default for SymbolsConfig {
             breakpad_symbol_dirs: Vec::new(),
             breakpad_symbol_cache: None,
             simpleperf_binary_cache: None,
-            use_debuginfod: false,
+            use_debuginfod: true,
             respect_nt_symbol_path: true,
         }
     }
@@ -350,8 +351,8 @@ const CONFIG_TEMPLATE: &str = r#"# samply configuration file
 #breakpad_symbol_cache = '{symbols_dir}/breakpad'
 # Directory with the layout used by simpleperf's scripts (same as --simpleperf-binary-cache).
 #simpleperf_binary_cache = ''
-# Look up symbols via debuginfod (Linux). Also enabled by the SAMPLY_USE_DEBUGINFOD env var.
-#use_debuginfod = false
+# Look up symbols and source files via the debuginfod servers in the DEBUGINFOD_URLS env var.
+#use_debuginfod = true
 # Respect the _NT_SYMBOL_PATH environment variable.
 #respect_nt_symbol_path = true
 "#;
