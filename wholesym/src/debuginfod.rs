@@ -164,6 +164,12 @@ impl OfficialDebuginfodDownloader {
         buildid: &str,
         file_type: DebuginfodRequestType,
     ) -> Option<PathBuf> {
+        if self.all_urls.is_empty() {
+            // Without any server URLs, debuginfod-find fails without even
+            // checking its cache. Don't bother spawning it.
+            return None;
+        }
+
         let mut cmd = tokio::process::Command::new(OFFICIAL_DEBUGINFOD_BINARY);
         cmd.env("DEBUGINFOD_URLS", self.all_urls.join(" "));
 
