@@ -96,6 +96,11 @@ pub trait DownloaderObserver: Send + Sync + 'static {
 
 static NEXT_DOWNLOAD_ID: AtomicU64 = AtomicU64::new(0);
 
+/// Returns a new download ID which is unique within this process.
+pub(crate) fn next_download_id() -> u64 {
+    NEXT_DOWNLOAD_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A helper struct with a drop handler. This lets us detect when a download
 /// is cancelled by dropping the future.
 pub struct DownloadStatusReporter {
@@ -107,7 +112,7 @@ pub struct DownloadStatusReporter {
 
 impl DownloadStatusReporter {
     pub fn new(observer: Option<Arc<dyn DownloaderObserver>>, url: &str) -> Self {
-        let download_id = NEXT_DOWNLOAD_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let download_id = next_download_id();
 
         if let Some(observer) = &observer {
             observer.on_new_download_before_connect(download_id, url);
