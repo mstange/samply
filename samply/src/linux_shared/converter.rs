@@ -2016,6 +2016,7 @@ impl Marker for MmapMarker {
 mod tests {
     use clap::Parser;
     use linux_perf_data::linux_perf_event_reader::{CpuMode, Mmap2InodeAndVersion, RawData};
+    use wholesym::PeCodeId;
 
     use super::*;
     use crate::cli::{Action, Opt};
@@ -2093,14 +2094,15 @@ mod tests {
     #[test]
     fn anonymous_mapping_covering_a_pe_image_is_a_library() {
         let mut converter = make_converter();
-        let exe = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../fixtures/win64-ci/firefox.exe"
-        );
-        // The file mapping of the PE header, which is not executable code.
-        converter
-            .pe_mappings
-            .check_mmap(exe.as_bytes(), 0x140000000);
+        // Added directly, because the Nix build has no PE fixture to read.
+        converter.pe_mappings.insert(SuspectedPeMapping {
+            path: "game.exe".into(),
+            code_id: CodeId::PeCodeId(PeCodeId {
+                timestamp: 0,
+                image_size: 0x100000,
+            }),
+            avma_range: AvmaRange::with_start_size(0x140000000, 0x100000),
+        });
         mmap(&mut converter, 0x140000000, 0x100000, b"");
         let process = converter.processes.get_by_pid(1, &mut converter.profile);
         assert!(!process.lib_mapping_ops.is_empty());
