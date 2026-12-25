@@ -173,11 +173,7 @@ pub fn run(
     let mut wait_status = process.wait().unwrap();
 
     for i in 2..=iteration_count {
-        let previous_run_exited_with_success = match &wait_status {
-            WaitStatus::Exited(_pid, exit_code) => ExitStatus::from_raw(*exit_code).success(),
-            _ => false,
-        };
-        if !ignore_exit_code && !previous_run_exited_with_success {
+        if !ignore_exit_code && !to_exit_status(wait_status).success() {
             eprintln!(
                 "Skipping remaining iterations due to non-success exit status: {wait_status:?}"
             );
@@ -232,12 +228,16 @@ pub fn run(
         .join()
         .expect("couldn't join observer thread");
 
-    let exit_status = match wait_status {
-        WaitStatus::Exited(_pid, exit_code) => ExitStatus::from_raw(exit_code),
-        _ => ExitStatus::default(),
-    };
+    Ok((profile, to_exit_status(wait_status)))
+}
 
-    Ok((profile, exit_status))
+fn to_exit_status(wait_status: WaitStatus) -> ExitStatus {
+    // A raw wait status has the exit code in its second byte and the signal in its first.
+    match wait_status {
+        WaitStatus::Exited(_pid, exit_code) => ExitStatus::from_raw(exit_code << 8),
+        WaitStatus::Signaled(_pid, signal, _core_dumped) => ExitStatus::from_raw(signal as i32),
+        _ => ExitStatus::default(),
+    }
 }
 
 fn start_profiling_pid(
@@ -716,4 +716,26 @@ fn get_process_cmdline(pid: u32) -> std::io::Result<(String, Vec<String>)> {
     };
 
     Ok((exe_name, cmdline))
+}
+
+#[cfg(test)]
+mod test {
+    use nix::sys::signal::Signal;
+    use nix::unistd::Pid;
+
+    use super::*;
+
+    #[test]
+    fn exit_status_keeps_code_and_signal() {
+        let pid = Pid::from_raw(1);
+
+        let status = to_exit_status(WaitStatus::Exited(pid, 0));
+        assert!(status.success());
+
+        let status = to_exit_status(WaitStatus::Exited(pid, 101));
+        assert_eq!((status.code(), status.signal()), (Some(101), None));
+
+        let status = to_exit_status(WaitStatus::Signaled(pid, Signal::SIGABRT, true));
+        assert_eq!((status.code(), status.signal()), (None, Some(6)));
+    }
 }
