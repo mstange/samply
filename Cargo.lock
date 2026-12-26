@@ -2629,7 +2629,6 @@ dependencies = [
  "object",
  "opener",
  "os-release",
- "parking_lot",
  "percent-encoding",
  "platform-dirs",
  "plist",
