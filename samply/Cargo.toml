@@ -74,7 +74,6 @@ plist = "1.8.0"
 
 [target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
 
-parking_lot = "0.12.2"
 num_cpus = "1.13.1"
 uname = "0.1.1"
 nix = { version = "0.31", features = ["fs", "process"] }
