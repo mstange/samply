@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
 
-use framehop::Unwinder;
+use framehop::{Arch, Unwinder};
 use fxprof_processed_profile::{
     CounterDisplayConfig, CounterHandle, LibraryHandle, MarkerTiming, ProcessHandle, Profile,
     StringHandle, ThreadHandle, Timestamp,
 };
 
+use super::mmap_range_or_vec::MmapRangeOrVec;
 use super::process_threads::ProcessThreads;
 use super::thread::Thread;
 use crate::shared::jit_category_manager::JitCategoryManager;
@@ -20,9 +21,9 @@ use crate::shared::recycling::{ProcessRecyclingData, ThreadRecycler};
 use crate::shared::timestamp_converter::TimestampConverter;
 use crate::shared::unresolved_samples::UnresolvedSamples;
 
-pub struct Process<U> {
+pub struct Process<A: Arch> {
     pub profile_process: ProcessHandle,
-    pub unwinder: U,
+    pub unwinder: Unwinder<A, MmapRangeOrVec>,
     pub jitdump_manager: JitDumpManager,
     pub lib_mapping_ops: LibMappingOpQueue,
     pub name: Option<String>,
@@ -39,15 +40,12 @@ pub struct Process<U> {
     pub mem_counter: Option<CounterHandle>,
 }
 
-pub struct ProcessForkData<U> {
-    unwinder: U,
+pub struct ProcessForkData<A: Arch> {
+    unwinder: Unwinder<A, MmapRangeOrVec>,
     lib_mapping_ops: LibMappingOpQueue,
 }
 
-impl<U> Process<U>
-where
-    U: Unwinder + Default,
-{
+impl<A: Arch> Process<A> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         pid: i32,
@@ -62,7 +60,7 @@ where
     ) -> Self {
         Self {
             profile_process: process_handle,
-            unwinder: U::default(),
+            unwinder: Unwinder::default(),
             jitdump_manager: JitDumpManager::new(unlink_aux_files, should_emit_jit_markers),
             lib_mapping_ops: Default::default(),
             name: name.clone(),
@@ -88,7 +86,7 @@ where
     }
 
     /// Called when this process forks and creates a child process.
-    pub fn clone_fork_data(&self) -> ProcessForkData<U> {
+    pub fn clone_fork_data(&self) -> ProcessForkData<A> {
         ProcessForkData {
             unwinder: self.unwinder.clone(),
             lib_mapping_ops: self.lib_mapping_ops.clone(),
@@ -96,7 +94,7 @@ where
     }
 
     /// Called on the child process that was created by the fork.
-    pub fn adopt_fork_data_from_parent(&mut self, fork_data: ProcessForkData<U>) {
+    pub fn adopt_fork_data_from_parent(&mut self, fork_data: ProcessForkData<A>) {
         self.unwinder = fork_data.unwinder;
         self.lib_mapping_ops = fork_data.lib_mapping_ops;
     }
@@ -191,7 +189,7 @@ where
         jit_category_manager: &mut JitCategoryManager,
         timestamp_converter: &TimestampConverter,
     ) -> (ProcessSampleData, Option<(String, ProcessRecyclingData)>) {
-        self.unwinder = U::default();
+        self.unwinder = Unwinder::default();
 
         let perf_map_mappings = if !self.unresolved_samples.is_empty() {
             try_load_perf_map(

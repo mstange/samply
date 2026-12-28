@@ -1,7 +1,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
-use framehop::Unwinder;
+use framehop::Arch;
 use fxprof_processed_profile::{Category, CategoryColor, Profile, Timestamp};
 
 use super::process::Process;
@@ -13,11 +13,8 @@ use crate::shared::recycling::{ProcessRecycler, ProcessRecyclingData, ThreadRecy
 use crate::shared::timestamp_converter::TimestampConverter;
 use crate::shared::unresolved_samples::UnresolvedStacks;
 
-pub struct Processes<U>
-where
-    U: Unwinder + Default,
-{
-    processes_by_pid: HashMap<i32, Process<U>>,
+pub struct Processes<A: Arch> {
+    processes_by_pid: HashMap<i32, Process<A>>,
 
     /// Some() if a thread should be merged into a previously exited
     /// thread of the same name.
@@ -33,10 +30,7 @@ where
     should_emit_jit_markers: bool,
 }
 
-impl<U> Processes<U>
-where
-    U: Unwinder + Default,
-{
+impl<A: Arch> Processes<A> {
     pub fn new(allow_reuse: bool, unlink_aux_data: bool, should_emit_jit_markers: bool) -> Self {
         let process_recycler = if allow_reuse {
             Some(ProcessRecycler::new())
@@ -58,7 +52,7 @@ where
         name: Option<String>,
         start_time: Timestamp,
         profile: &mut Profile,
-    ) -> &mut Process<U> {
+    ) -> &mut Process<A> {
         match self.processes_by_pid.entry(pid) {
             Entry::Vacant(entry) => {
                 if let (Some(process_recycler), Some(name_ref)) =
@@ -144,7 +138,7 @@ where
         }
     }
 
-    pub fn get_by_pid(&mut self, pid: i32, profile: &mut Profile) -> &mut Process<U> {
+    pub fn get_by_pid(&mut self, pid: i32, profile: &mut Profile) -> &mut Process<A> {
         self.processes_by_pid.entry(pid).or_insert_with(|| {
             let fake_start_time = Timestamp::from_millis_since_reference(0.0);
             let process_handle =

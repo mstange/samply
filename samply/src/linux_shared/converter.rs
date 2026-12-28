@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use byteorder::LittleEndian;
 use debugid::DebugId;
-use framehop::{ExplicitModuleSectionInfo, FrameAddress, Module, Unwinder};
+use framehop::{Arch, Cache, ExplicitModuleSectionInfo, FrameAddress, Module, Unwinder};
 use fxprof_processed_profile::{
     Category, CategoryColor, CategoryHandle, CpuDelta, FrameFlags, LibraryHandle, LibraryInfo,
     Marker, MarkerField, MarkerTiming, PlatformSpecificReferenceTimestamp, Profile,
@@ -61,13 +61,10 @@ use crate::shared::utils::open_file_with_fallback;
 
 const PROT_EXEC: u32 = 0b100;
 
-pub struct Converter<U>
-where
-    U: Unwinder<Module = Module<MmapRangeOrVec>> + Default,
-{
-    cache: U::Cache,
+pub struct Converter<A: Arch> {
+    cache: Cache<A>,
     profile: Profile,
-    processes: Processes<U>,
+    processes: Processes<A>,
     timestamp_converter: TimestampConverter,
     current_sample_time: u64,
     build_ids: HashMap<DsoKey, DsoInfo>,
@@ -127,10 +124,7 @@ struct SimpleperfSymbolTables {
 
 const DEFAULT_OFF_CPU_SAMPLING_INTERVAL_NS: u64 = 1_000_000; // 1ms
 
-impl<U> Converter<U>
-where
-    U: Unwinder<Module = Module<MmapRangeOrVec>> + Default,
-{
+impl<A: Arch> Converter<A> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         profile_creation_props: &ProfileCreationProps,
@@ -140,7 +134,7 @@ where
         linux_version: Option<&str>,
         first_sample_time: u64,
         endian: Endianness,
-        cache: U::Cache,
+        cache: Cache<A>,
         binary_lookup_dirs: Vec<PathBuf>,
         aux_file_lookup_dirs: Vec<PathBuf>,
         interpretation: EventInterpretation,
@@ -241,7 +235,7 @@ where
         self.profile.set_os_name(os_name);
     }
 
-    pub fn handle_main_event_sample<C: ConvertRegs<UnwindRegs = U::UnwindRegs>>(
+    pub fn handle_main_event_sample<C: ConvertRegs<UnwindRegs = A::UnwindRegs>>(
         &mut self,
         e: &SampleRecord,
     ) {
@@ -381,7 +375,7 @@ where
         }
     }
 
-    pub fn handle_sched_switch_sample<C: ConvertRegs<UnwindRegs = U::UnwindRegs>>(
+    pub fn handle_sched_switch_sample<C: ConvertRegs<UnwindRegs = A::UnwindRegs>>(
         &mut self,
         e: &SampleRecord,
     ) {
@@ -408,11 +402,38 @@ where
             .unresolved_stacks
             .convert_no_kernel(stack.iter().rev().cloned());
         let thread = process.threads.get_thread_by_tid(tid, &mut self.profile);
-        thread.off_cpu_stack = Some(stack_index);
 
         let timestamp_mono = e
             .timestamp
             .expect("Can't handle context switch without time");
+        if self.off_cpu_indicator == Some(OffCpuIndicator::SchedSwitchAndSamples) {
+            // Without switch-in records, we only learn that a thread is running again
+            // from its next sample. But a thread can wake up and block again before
+            // any main event sample hits it. Its sched_switch sample shows that it was
+            // running, so end the previous off-CPU period here. Otherwise that period
+            // would be attributed to this new switch-out's stack.
+            let off_cpu_sample = self
+                .context_switch_handler
+                .handle_on_cpu_sample(timestamp_mono, &mut thread.context_switch_data);
+            if let (Some(off_cpu_sample), Some(off_cpu_stack)) =
+                (off_cpu_sample, thread.off_cpu_stack.take())
+            {
+                let cpu_delta_ns = self
+                    .context_switch_handler
+                    .consume_cpu_delta(&mut thread.context_switch_data);
+                process_off_cpu_sample_group(
+                    off_cpu_sample,
+                    thread.profile_thread,
+                    cpu_delta_ns,
+                    &self.timestamp_converter,
+                    self.off_cpu_weight_per_sample,
+                    off_cpu_stack,
+                    &mut process.unresolved_samples,
+                );
+            }
+        }
+        thread.off_cpu_stack = Some(stack_index);
+
         if self.off_cpu_indicator == Some(OffCpuIndicator::SchedSwitchAndSamples) {
             // Treat this sched_switch sample as a switch-out.
             // Sometimes we have sched_switch samples but no context switch records; for
@@ -452,7 +473,7 @@ where
         }
     }
 
-    pub fn handle_rss_stat_sample<C: ConvertRegs<UnwindRegs = U::UnwindRegs>>(
+    pub fn handle_rss_stat_sample<C: ConvertRegs<UnwindRegs = A::UnwindRegs>>(
         &mut self,
         e: &SampleRecord,
     ) {
@@ -539,7 +560,7 @@ where
         );
     }
 
-    pub fn handle_other_event_sample<C: ConvertRegs<UnwindRegs = U::UnwindRegs>>(
+    pub fn handle_other_event_sample<C: ConvertRegs<UnwindRegs = A::UnwindRegs>>(
         &mut self,
         e: &SampleRecord,
         attr_index: usize,
@@ -613,10 +634,10 @@ where
     ///    bytes on the stack are just copied into the perf.data file, and we
     ///    need to do the unwinding now, based on the register values in
     ///    `e.user_regs` and the raw stack bytes in `e.user_stack`.
-    fn get_sample_stack<C: ConvertRegs<UnwindRegs = U::UnwindRegs>>(
+    fn get_sample_stack<C: ConvertRegs<UnwindRegs = A::UnwindRegs>>(
         e: &SampleRecord,
-        unwinder: &U,
-        cache: &mut U::Cache,
+        unwinder: &Unwinder<A, MmapRangeOrVec>,
+        cache: &mut Cache<A>,
         stack: &mut Vec<StackFrame>,
         fold_recursive_prefix: bool,
         call_chain_return_addresses_are_preadjusted: bool,
@@ -1675,6 +1696,11 @@ where
             debug_frame: None,
             text_segment_svma: None,
             text_segment: None,
+            pdata: None,
+            rdata_svma: None,
+            rdata: None,
+            xdata_svma: None,
+            xdata: None,
         }
     }
 

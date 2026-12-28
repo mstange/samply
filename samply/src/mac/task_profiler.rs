@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crossbeam_channel::Receiver;
 use framehop::{
     CacheNative, ExplicitModuleSectionInfo, FrameAddress, MayAllocateDuringUnwind, Module,
-    Unwinder, UnwinderNative,
+    UnwinderNative,
 };
 use fxprof_processed_profile::debugid::DebugId;
 use fxprof_processed_profile::{
@@ -107,7 +107,7 @@ pub struct TaskProfiler {
     main_thread_handle: ThreadHandle,
     main_thread_label: StringHandle,
     ignored_errors: Vec<SamplingError>,
-    unwinder: UnwinderNative<UnwindSectionBytes, MayAllocateDuringUnwind>,
+    unwinder: UnwinderNative<UnwindSectionBytes>,
     path_receiver: Receiver<ProcessSpecificPath>,
     jitdump_manager: JitDumpManager,
     marker_file_paths: Vec<(ThreadHandle, PathBuf)>,
@@ -563,6 +563,11 @@ impl TaskProfiler {
                 debug_frame,
                 text_segment_svma,
                 text_segment,
+                pdata: None,
+                rdata_svma: None,
+                rdata: None,
+                xdata_svma: None,
+                xdata: None,
             },
         );
         self.unwinder.add_module(module);

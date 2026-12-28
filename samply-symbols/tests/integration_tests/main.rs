@@ -505,6 +505,35 @@ fn example_linux_plt_stubs() {
 }
 
 #[test]
+fn loongarch64_plt_stubs() {
+    // LoongArch has a 32-byte PLT header and reserves only two .got.plt entries.
+    let symbol_map = load_symbol_map_from_location(
+        FileLocationType(fixtures_dir().join("other").join("plt-loongarch64")),
+        None,
+    )
+    .unwrap();
+
+    for (address, expected_name) in [
+        (0x5e0, "<PLT header>"),
+        // The symbol name demangling strips one leading underscore.
+        (0x600, "_libc_start_main@plt"),
+        (0x610, "getenv@plt"),
+        (0x620, "abort@plt"),
+        (0x630, "puts@plt"),
+        (0x85c, "main"),
+    ] {
+        let result = symbol_map
+            .lookup_sync(LookupAddress::Relative(address))
+            .unwrap();
+        assert_eq!(
+            symbol_map.resolve_symbol_name(result.symbol.name),
+            expected_name
+        );
+        assert_eq!(result.symbol.address, address);
+    }
+}
+
+#[test]
 fn example_linux_fallback() {
     let symbol_map = load_symbol_map_from_location(
         FileLocationType(fixtures_dir().join("other").join("example-linux-fallback")),

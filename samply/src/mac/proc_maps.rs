@@ -516,16 +516,13 @@ fn with_suspended_thread<R>(
 }
 
 pub struct StackwalkerRef<'a> {
-    unwinder: &'a framehop::UnwinderNative<UnwindSectionBytes, framehop::MayAllocateDuringUnwind>,
+    unwinder: &'a framehop::UnwinderNative<UnwindSectionBytes>,
     cache: &'a mut framehop::CacheNative<framehop::MayAllocateDuringUnwind>,
 }
 
 impl<'a> StackwalkerRef<'a> {
     pub fn new(
-        unwinder: &'a framehop::UnwinderNative<
-            UnwindSectionBytes,
-            framehop::MayAllocateDuringUnwind,
-        >,
+        unwinder: &'a framehop::UnwinderNative<UnwindSectionBytes>,
         cache: &'a mut framehop::CacheNative<framehop::MayAllocateDuringUnwind>,
     ) -> Self {
         Self { unwinder, cache }
@@ -600,7 +597,6 @@ fn do_stackwalk(
 
     // println!("begin unwinding for pc 0x{:x} with regs {:?}", pc, regs);
 
-    use framehop::Unwinder;
     let mut iter = stackwalker
         .unwinder
         .iter_frames(pc, regs, stackwalker.cache, &mut read_stack);
