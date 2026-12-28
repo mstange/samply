@@ -144,7 +144,14 @@ impl SymbolManagerConfig {
         self
     }
 
-    /// When debuginfod-find is not found in $PATH, you need to specify a custom cache directory with `debuginfod_cache_dir_if_not_installed`.
+    /// Whether debuginfod should be used, i.e. whether the servers in the `DEBUGINFOD_URLS`
+    /// environment variable should be queried. Defaults to `false`, even if
+    /// `DEBUGINFOD_URLS` is set.
+    ///
+    /// Wholesym will make use `debuginfod-find` if available (i.e. if `debuginfod-find`
+    // is found in `$PATH`), which manages its own cache. Otherwise, wholesym falls back
+    // to a built-in client , but only if a cache directory has been specified with
+    /// `debuginfod_cache_dir_if_not_installed`.
     pub fn use_debuginfod(mut self, flag: bool) -> Self {
         self.use_debuginfod = flag;
         self
@@ -157,11 +164,11 @@ impl SymbolManagerConfig {
     }
 
     /// Add a server to search for ELF debuginfo and executable files, along with a local cache directory.
-    /// These servers are consulted independently of `use_debuginfod`.
+    /// These servers are only consulted if `use_debuginfod` is set. They are queried in
+    /// addition to the servers in the `DEBUGINFOD_URLS` environment variable.
     ///
-    /// This method can be called multiple times; the servers and caches will be tried in the order of those calls.
-    ///
-    /// Note: `cache_dir` is ignored when `debuginfod-find` is found in $PATH
+    /// This method can be called multiple times. If `debuginfod-find` is found in `$PATH`,
+    /// `cache_dir` is ignored, since `debuginfod-find` has its own cache management.
     pub fn extra_debuginfod_server(
         mut self,
         base_url: impl Into<String>,
