@@ -537,6 +537,7 @@ where
                 if count == 0 {
                     // We've hit the end of the input.
                     if filled_bytes_this_chunk > 0 {
+                        uncompressed_size_in_bytes += filled_bytes_this_chunk as u64;
                         // Truncate the final chunk and send it.
                         producer.truncate(filled_bytes_this_chunk);
                         let _ = producer.swap().await;
@@ -629,6 +630,64 @@ mod tests {
             .unwrap();
         let bytes = pending.download_to_memory().await.unwrap();
         assert_eq!(bytes, b"abcde");
+    }
+
+    #[derive(Default)]
+    struct SizeRecordingObserver {
+        completed_sizes: std::sync::Mutex<Vec<u64>>,
+        created_sizes: std::sync::Mutex<Vec<u64>>,
+    }
+
+    impl DownloaderObserver for SizeRecordingObserver {
+        fn on_new_download_before_connect(&self, _download_id: u64, _url: &str) {}
+        fn on_download_started(&self, _download_id: u64) {}
+        fn on_download_progress(&self, _: u64, _: u64, _: Option<u64>) {}
+        fn on_download_completed(
+            &self,
+            _download_id: u64,
+            uncompressed_size_in_bytes: u64,
+            _time_until_headers: Duration,
+            _time_until_completed: Duration,
+        ) {
+            self.completed_sizes
+                .lock()
+                .unwrap()
+                .push(uncompressed_size_in_bytes);
+        }
+        fn on_download_failed(&self, _download_id: u64, _reason: DownloadError) {}
+        fn on_download_canceled(&self, _download_id: u64) {}
+        fn on_file_created(&self, _path: &Path, size_in_bytes: u64) {
+            self.created_sizes.lock().unwrap().push(size_in_bytes);
+        }
+        fn on_file_accessed(&self, _path: &Path) {}
+        fn on_file_missed(&self, _path: &Path) {}
+    }
+
+    #[tokio::test]
+    async fn download_to_file_reports_full_size() {
+        // One size below the 2 MiB chunk size, and one that ends in a partial chunk.
+        for len in [5, 2 * 1024 * 1024 + 3] {
+            let body = vec![b'x'; len];
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+                .mount(&server)
+                .await;
+
+            let observer = Arc::new(SizeRecordingObserver::default());
+            let dir = tempfile::tempdir().unwrap();
+            let dest_path = dir.path().join("file");
+            let downloader = Downloader::new_with_max_retries(0);
+            let pending = downloader
+                .initiate_download(&server.uri(), Some(observer.clone()))
+                .await
+                .unwrap();
+            pending.download_to_file(&dest_path).await.unwrap();
+
+            assert_eq!(std::fs::metadata(&dest_path).unwrap().len(), len as u64);
+            assert_eq!(*observer.completed_sizes.lock().unwrap(), [len as u64]);
+            assert_eq!(*observer.created_sizes.lock().unwrap(), [len as u64]);
+        }
     }
 
     #[tokio::test]
