@@ -281,6 +281,12 @@ async fn do_record_action(record_args: cli::RecordArgs, config: &Config) {
         store.finish().await;
     }
 
+    // Like a shell, report a command which was ended by signal N as 128 + N.
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&exit_status) {
+        std::process::exit(128 + signal);
+    }
+
     std::process::exit(exit_status.code().unwrap_or(0));
 }
 

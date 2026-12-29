@@ -15,6 +15,7 @@
  - All platforms: The symbol cache limits (previously fixed at 10 GB / 2 weeks) can now be configured, and symbols used within the last day are no longer deleted at startup.
  - Linux: Fix recording on kernels whose page size is not 4 KiB.
  - Linux: Add support for LoongArch64, both for recording and for importing `perf.data` files.
+ - Linux, macOS: `samply record` exits with the exit code of the recorded command, or with 128 + N if signal N ended it.
  - Windows: The Microsoft Symbol Server is enabled by default in the generated config file, so system library symbols work without `--windows-symbol-server`.
 
 ## 0.13.1 - 2025-02-01
