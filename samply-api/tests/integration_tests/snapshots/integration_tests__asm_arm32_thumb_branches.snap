@@ -1,0 +1,94 @@
+---
+source: samply-api/tests/integration_tests/main.rs
+expression: response
+---
+{
+  "arch": "arm",
+  "instructions": [
+    [
+      0,
+      "push {r4, r5, r6, r7, lr}"
+    ],
+    [
+      2,
+      "add r7, sp, 0xc"
+    ],
+    [
+      4,
+      "push.w {fp}"
+    ],
+    [
+      8,
+      "mov r5, r1"
+    ],
+    [
+      10,
+      "mov r6, r0"
+    ],
+    [
+      12,
+      "bl.w 0x48ab4 <calloc>"
+    ],
+    [
+      16,
+      "mov r4, r0"
+    ],
+    [
+      18,
+      "cbnz r0, $+0x16"
+    ],
+    [
+      20,
+      "muls r5, r6, r5"
+    ],
+    [
+      22,
+      "mov r0, r5"
+    ],
+    [
+      24,
+      "bl.w 0xf8b9c <(anonymous namespace)::fallback_malloc(unsigned int)>"
+    ],
+    [
+      28,
+      "cbz r0, $+0xa"
+    ],
+    [
+      30,
+      "mov r1, r5"
+    ],
+    [
+      32,
+      "mov r4, r0"
+    ],
+    [
+      34,
+      "blx.w 0x3bc10 <EntryPoint+0x3bc10>"
+    ],
+    [
+      38,
+      "b 0xf8c86"
+    ],
+    [
+      40,
+      "movs r4, 0x0"
+    ],
+    [
+      42,
+      "mov r0, r4"
+    ],
+    [
+      44,
+      "pop.w {fp}"
+    ],
+    [
+      48,
+      "pop {r4, r5, r6, r7, pc}"
+    ]
+  ],
+  "size": "0x32",
+  "startAddress": "0xf8c5c",
+  "syntax": [
+    "ARM"
+  ]
+}

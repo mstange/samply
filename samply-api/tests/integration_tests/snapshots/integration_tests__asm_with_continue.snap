@@ -43,7 +43,7 @@ expression: response
     ],
     [
       18,
-      "bne 0x51fea"
+      "bne 0x51fec"
     ],
     [
       20,
@@ -71,7 +71,7 @@ expression: response
     ],
     [
       34,
-      "b.w 0x53480 <ElfLoader::Init()+0x1bb>"
+      "b.w 0x53484 <ElfLoader::GetMappableFromPath(char const*)>"
     ]
   ],
   "size": "0x26",
