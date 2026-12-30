@@ -557,6 +557,29 @@ fn asm_with_continue() {
 }
 
 #[test]
+fn asm_arm32_thumb_branches() {
+    // Checks the computed targets of the following types of relative branches:
+    //  - `bl` to another Thumb function, whose symbol address has the thumb bit set
+    //  - `blx` to an ARM mode PLT stub, from an address which is not 4-byte aligned
+    //  - 16-bit unconditional `b` within the function
+    // 16-bit conditional `b` and 32-bit unconditional `b` are covered by `asm_with_continue`.
+    let response = query_api_json(
+        "/asm/v1",
+        r#"{
+            "name": "libmozglue.so",
+            "codeId": "7c7be40cf229ed7c55c41233b93eba456dcbc082",
+            "debugName": "libmozglue.so",
+            "debugId": "0CE47B7C29F27CED55C41233B93EBA450",
+            "startAddress": "0xf8c5d",
+            "size": "0x32"
+        }"#,
+        fixtures_dir().join("android32-local"),
+    );
+
+    insta::assert_json_snapshot!(response);
+}
+
+#[test]
 fn asm_x86_64() {
     let response = query_api_json(
         "/asm/v1",

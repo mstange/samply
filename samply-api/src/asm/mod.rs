@@ -319,8 +319,22 @@ impl<FT: FileTypes> BranchTargetFormatter<'_, FT> {
     /// Returns `None` for jumps within the current function, except if the target
     /// is at the very start of the current function (for recursive / tail calls).
     fn format(&self, target_address: u32) -> Option<String> {
+        self.format_with_thumb_bit(target_address, 0)
+    }
+
+    /// Like `format`, but for branches to ARM32 Thumb code. The symbol addresses of
+    /// Thumb functions usually have the lowest bit set, so we need to set it in the
+    /// target address, too. Otherwise we'd find the symbol before the target function.
+    fn format_thumb(&self, target_address: u32) -> Option<String> {
+        self.format_with_thumb_bit(target_address, 1)
+    }
+
+    fn format_with_thumb_bit(&self, target_address: u32, thumb_bit: u32) -> Option<String> {
+        let target_address = target_address | thumb_bit;
         if let Some(function_range) = &self.function_range {
-            if function_range.contains(&target_address) && target_address != function_range.start {
+            if function_range.contains(&target_address)
+                && target_address != function_range.start | thumb_bit
+            {
                 return None;
             }
         }
@@ -330,10 +344,11 @@ impl<FT: FileTypes> BranchTargetFormatter<'_, FT> {
         let symbol_name = symbol_map.resolve_symbol_name(lookup_result.symbol.name);
 
         // Check if we're at the function start or inside it.
-        Some(if lookup_result.symbol.address == target_address {
+        let symbol_address = lookup_result.symbol.address | thumb_bit;
+        Some(if symbol_address == target_address {
             format!("<{}>", symbol_name)
         } else {
-            let offset = target_address - lookup_result.symbol.address;
+            let offset = target_address - symbol_address;
             format!("<{}+0x{:x}>", symbol_name, offset)
         })
     }
@@ -567,7 +582,7 @@ impl InstructionDecoding for yaxpeax_arm::armv7::ARMv7 {
         inst: Self::Instruction,
         branch_targets: &BranchTargetFormatter<'_, FT>,
     ) -> DecodedInstruction {
-        use yaxpeax_arm::armv7::{ConditionedOpcode, Opcode, Operand};
+        use yaxpeax_arm::armv7::{ConditionCode, ConditionedOpcode, Opcode, Operand};
         let mut inst_str = inst.to_string();
 
         let is_relative_branch = matches!(inst.opcode, Opcode::B | Opcode::BL | Opcode::BLX);
@@ -578,11 +593,30 @@ impl InstructionDecoding for yaxpeax_arm::armv7::ARMv7 {
                     // For Thumb mode, the immediate is left-shifted by 1.
                     // Thumb instructions are 2-byte aligned.
                     let byte_offset = imm << 1;
-                    let dest = rel_address as i64 + offset as i64 + byte_offset as i64;
+                    // The offset is relative to the PC, which is 4 bytes after the start of
+                    // the branch instruction. For 16-bit conditional branches, yaxpeax-arm
+                    // has already added 2 of those 4 bytes to the immediate.
+                    let pc_offset = if !inst.wide() && inst.condition != ConditionCode::AL {
+                        2
+                    } else {
+                        4
+                    };
+                    let mut dest =
+                        rel_address as i64 + offset as i64 + pc_offset + byte_offset as i64;
+                    // BLX switches to ARM mode, where instructions are 4-byte aligned.
+                    let is_thumb_target = inst.opcode != Opcode::BLX;
+                    if !is_thumb_target {
+                        dest &= !0b11;
+                    }
                     let opcode =
                         ConditionedOpcode(inst.opcode, inst.s, inst.thumb_w, inst.condition);
                     inst_str = format!("{} 0x{:x}", opcode, dest);
-                    if let Some(symbol_info) = branch_targets.format(dest as u32) {
+                    let symbol_info = if is_thumb_target {
+                        branch_targets.format_thumb(dest as u32)
+                    } else {
+                        branch_targets.format(dest as u32)
+                    };
+                    if let Some(symbol_info) = symbol_info {
                         inst_str = format!("{} {}", inst_str, symbol_info);
                     }
                 }
