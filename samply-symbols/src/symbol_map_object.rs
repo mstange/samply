@@ -60,39 +60,46 @@ impl FullSymbolListEntry {
 struct ElfPltInfo {
     plt_start: u64,
     plt_header_size: u64,
-    plt_entry_size: u64,
-    got_plt_start: u64,
+    got_slots_start: u64,
     got_entry_size: u64,
-    got_reserved_entries_size: u64,
+    slot_count: u64,
+    jump_slot: object::RelocationFlags,
 }
 
 impl ElfPltInfo {
+    const STUB_SIZE: u64 = 16;
+
     fn for_object<'data, O: object::Object<'data>>(object_file: &O) -> Option<Self> {
+        use object::{elf, Architecture};
+
         let plt_section = object_file.section_by_name(".plt")?;
         let got_plt_section = object_file.section_by_name(".got.plt")?;
 
-        let (plt_header_size, plt_entry_size, got_reserved_entries) =
-            match object_file.architecture() {
-                object::Architecture::X86_64
-                | object::Architecture::X86_64_X32
-                | object::Architecture::I386 => (16u64, 16u64, 3u64),
-                object::Architecture::Aarch64 | object::Architecture::Aarch64_Ilp32 => {
-                    (32u64, 16u64, 3u64)
-                }
-                // LoongArch only reserves two .got.plt entries: _dl_runtime_resolve and the link map.
-                object::Architecture::LoongArch64 => (32u64, 16u64, 2u64),
-                _ => return None,
-            };
+        let arch = object_file.architecture();
+        let (plt_header_size, got_entry_size, got_reserved_entries, r_type) = match arch {
+            // The x32 ABI uses 8-byte GOT entries even though the ELF file is 32-bit.
+            Architecture::X86_64 | Architecture::X86_64_X32 => (16, 8, 3, elf::R_X86_64_JUMP_SLOT),
+            Architecture::I386 => (16, 4, 3, elf::R_386_JMP_SLOT),
+            Architecture::Aarch64 => (32, 8, 3, elf::R_AARCH64_JUMP_SLOT),
+            Architecture::Aarch64_Ilp32 => (32, 4, 3, elf::R_AARCH64_P32_JUMP_SLOT),
+            // LoongArch reserves only two .got.plt entries: _dl_runtime_resolve and the link map.
+            Architecture::LoongArch64 => (32, 8, 2, elf::R_LARCH_JUMP_SLOT),
+            _ => return None,
+        };
 
-        let got_entry_size = if object_file.is_64() { 8u64 } else { 4u64 };
+        // Both sections bound the slot index. They can have different numbers
+        // of entries, e.g. when several TLS descriptors share one resolver.
+        let reserved_size = got_reserved_entries * got_entry_size;
+        let got_slots = got_plt_section.size().checked_sub(reserved_size)? / got_entry_size;
+        let plt_stubs = plt_section.size().checked_sub(plt_header_size)? / Self::STUB_SIZE;
 
         Some(Self {
             plt_start: plt_section.address(),
             plt_header_size,
-            plt_entry_size,
-            got_plt_start: got_plt_section.address(),
+            got_slots_start: got_plt_section.address().checked_add(reserved_size)?,
             got_entry_size,
-            got_reserved_entries_size: got_reserved_entries * got_entry_size,
+            slot_count: got_slots.min(plt_stubs),
+            jump_slot: object::RelocationFlags::Elf { r_type },
         })
     }
 
@@ -101,17 +108,15 @@ impl ElfPltInfo {
     }
 
     fn stub_relative_address(&self, base_address: u64, reloc_offset: u64) -> Option<u32> {
-        let got_slot_offset = reloc_offset
-            .checked_sub(self.got_plt_start)?
-            .checked_sub(self.got_reserved_entries_size)?;
-        if got_slot_offset % self.got_entry_size != 0 {
+        let offset = reloc_offset.checked_sub(self.got_slots_start)?;
+        let index = offset / self.got_entry_size;
+        if offset % self.got_entry_size != 0 || index >= self.slot_count {
             return None;
         }
 
-        let slot_index = got_slot_offset / self.got_entry_size;
         let plt_addr = self
             .plt_start
-            .checked_add(self.plt_header_size + slot_index * self.plt_entry_size)?;
+            .checked_add(self.plt_header_size + index * Self::STUB_SIZE)?;
         relative_address_u32(plt_addr, base_address)
     }
 }
@@ -180,10 +185,16 @@ impl<'a, Symbol: object::ObjectSymbol<'a>> SymbolList<'a, Symbol> {
 
         let dynsym_table = object_file.dynamic_symbol_table();
         for (reloc_offset, reloc) in dynamic_relocations {
-            let object::RelocationTarget::Symbol(symbol_index) = reloc.target() else {
+            let Some(plt_rel) = plt_info.stub_relative_address(base_address, reloc_offset) else {
                 continue;
             };
-            let Some(plt_rel) = plt_info.stub_relative_address(base_address, reloc_offset) else {
+            if reloc.flags() != plt_info.jump_slot {
+                // A TLS resolver or an unnamed IFUNC stub must not inherit
+                // the preceding stub's name.
+                entries.push((plt_rel, FullSymbolListEntry::EndAddress));
+                continue;
+            }
+            let object::RelocationTarget::Symbol(symbol_index) = reloc.target() else {
                 continue;
             };
             let Some(symbol_name) = dynamic_symbol_name(dynsym_table.as_ref(), symbol_index) else {
@@ -1120,7 +1131,60 @@ impl ExternalFileAddressRef {
 
 #[cfg(test)]
 mod tests {
-    use super::is_more_qualified_spelling;
+    use super::{is_more_qualified_spelling, ElfPltInfo, SymbolList};
+
+    #[test]
+    fn plt_stub_addresses() {
+        let bytes = std::fs::read("../fixtures/other/example-linux").unwrap();
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        let plt = ElfPltInfo::for_object(&file).unwrap();
+        let stub = |offset| plt.stub_relative_address(0x400000, offset);
+
+        // The only jump slot is printf. The next word starts .data.
+        assert_eq!(stub(0x404010), None);
+        assert_eq!(stub(0x404018), Some(0x1030));
+        assert_eq!(stub(0x404019), None);
+        assert_eq!(stub(0x404020), None);
+        assert_eq!(stub(0x404028), None);
+    }
+
+    #[test]
+    fn data_relocation_does_not_split_a_function() {
+        let mut bytes = std::fs::read("../fixtures/other/example-linux").unwrap();
+        // Move the first .rela.dyn relocation into .data. Treating it as a
+        // jump slot would put a stub at 0x1050, in the middle of _start.
+        let offset = &mut bytes[0x3f0..0x3f8];
+        assert_eq!(offset, 0x403ff0_u64.to_le_bytes());
+        offset.copy_from_slice(&0x404028_u64.to_le_bytes());
+
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        let list = SymbolList::new(&file, 0x400000, None, None);
+        let (start, _, name) = list.lookup_relative_address(0x1056).unwrap();
+        assert_eq!((start, &*name), (0x1040, "_start"));
+    }
+
+    #[test]
+    fn unnamed_plt_entry_does_not_inherit_the_previous_name() {
+        use object::elf::{R_X86_64_IRELATIVE, R_X86_64_JUMP_SLOT, R_X86_64_TLSDESC};
+
+        let mut bytes = std::fs::read("../fixtures/other/example-linux-fallback").unwrap();
+        // Replace the second .rela.plt entry's r_info. A TLS descriptor names
+        // a variable, while an IRELATIVE relocation has no symbol at all.
+        let info = u64::from_le_bytes(bytes[0x590..0x598].try_into().unwrap());
+        assert_eq!(info as u32, R_X86_64_JUMP_SLOT.0);
+        let tls = (info & !0xffff_ffff) | u64::from(R_X86_64_TLSDESC.0);
+        for replacement in [tls, u64::from(R_X86_64_IRELATIVE.0)] {
+            bytes[0x590..0x598].copy_from_slice(&replacement.to_le_bytes());
+            let file = object::File::parse(bytes.as_slice()).unwrap();
+            let list = SymbolList::new(&file, 0, None, None);
+            let (start, end, name) = list.lookup_relative_address(0x103f).unwrap();
+            assert_eq!(
+                (start, end, &*name),
+                (0x1030, 0x1040, "__stack_chk_fail@plt")
+            );
+            assert_eq!(list.lookup_relative_address(0x1040), None);
+        }
+    }
 
     #[test]
     fn qualification_added_by_the_symbol_table() {
