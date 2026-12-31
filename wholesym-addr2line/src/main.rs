@@ -182,14 +182,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let mut printed_anything = false;
-        let address = if relative {
-            LookupAddress::Relative(probe as u32)
+        let address_info = if relative {
+            match u32::try_from(probe) {
+                Ok(offset) => symbol_map.lookup(LookupAddress::Relative(offset)).await,
+                Err(_) => None,
+            }
         } else if file_offsets {
-            LookupAddress::FileOffset(probe)
+            symbol_map.lookup(LookupAddress::FileOffset(probe)).await
         } else {
-            LookupAddress::Svma(probe)
+            symbol_map.lookup(LookupAddress::Svma(probe)).await
         };
-        if let Some(address_info) = symbol_map.lookup(address).await {
+        if let Some(address_info) = address_info {
             if let Some(frames) = address_info.frames {
                 if do_functions || do_inlines {
                     for (i, frame) in frames.iter().enumerate() {
