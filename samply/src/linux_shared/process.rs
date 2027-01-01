@@ -24,6 +24,9 @@ use crate::shared::unresolved_samples::UnresolvedSamples;
 pub struct Process<A: Arch> {
     pub profile_process: ProcessHandle,
     pub unwinder: Unwinder<A, MmapRangeOrVec>,
+    // Include mappings without a framehop module, e.g. when importing a
+    // recording from another machine and the binary isn't available here.
+    pub max_known_code_address: u64,
     pub jitdump_manager: JitDumpManager,
     pub lib_mapping_ops: LibMappingOpQueue,
     pub name: Option<String>,
@@ -42,6 +45,7 @@ pub struct Process<A: Arch> {
 
 pub struct ProcessForkData<A: Arch> {
     unwinder: Unwinder<A, MmapRangeOrVec>,
+    max_known_code_address: u64,
     lib_mapping_ops: LibMappingOpQueue,
 }
 
@@ -61,6 +65,7 @@ impl<A: Arch> Process<A> {
         Self {
             profile_process: process_handle,
             unwinder: Unwinder::default(),
+            max_known_code_address: 0,
             jitdump_manager: JitDumpManager::new(unlink_aux_files, should_emit_jit_markers),
             lib_mapping_ops: Default::default(),
             name: name.clone(),
@@ -89,6 +94,7 @@ impl<A: Arch> Process<A> {
     pub fn clone_fork_data(&self) -> ProcessForkData<A> {
         ProcessForkData {
             unwinder: self.unwinder.clone(),
+            max_known_code_address: self.max_known_code_address,
             lib_mapping_ops: self.lib_mapping_ops.clone(),
         }
     }
@@ -96,6 +102,7 @@ impl<A: Arch> Process<A> {
     /// Called on the child process that was created by the fork.
     pub fn adopt_fork_data_from_parent(&mut self, fork_data: ProcessForkData<A>) {
         self.unwinder = fork_data.unwinder;
+        self.max_known_code_address = fork_data.max_known_code_address;
         self.lib_mapping_ops = fork_data.lib_mapping_ops;
     }
 
@@ -270,6 +277,9 @@ impl<A: Arch> Process<A> {
         relative_address_at_start: u32,
         info: LibMappingInfo,
     ) {
+        self.max_known_code_address = self
+            .max_known_code_address
+            .max(end_address.saturating_sub(1));
         self.lib_mapping_ops.push(
             timestamp,
             LibMappingOp::Add(LibMappingAdd {
@@ -313,14 +323,12 @@ impl<A: Arch> Process<A> {
 
         let (category, js_frame) =
             jit_category_manager.classify_jit_symbol(symbol_name.unwrap_or(""), None, profile);
-        self.lib_mapping_ops.push(
+        self.add_regular_lib_mapping(
             timestamp,
-            LibMappingOp::Add(LibMappingAdd {
-                start_avma: start_address,
-                end_avma: end_address,
-                relative_address_at_start,
-                info: LibMappingInfo::new_jit_function(lib_handle, category, js_frame),
-            }),
+            start_address,
+            end_address,
+            relative_address_at_start,
+            LibMappingInfo::new_jit_function(lib_handle, category, js_frame),
         );
     }
 
@@ -332,11 +340,13 @@ impl<A: Arch> Process<A> {
         size: u32,
         info: LibMappingInfo,
     ) {
+        let end_avma = start_avma + u64::from(size);
+        self.max_known_code_address = self.max_known_code_address.max(end_avma.saturating_sub(1));
         self.jit_app_cache_mapping_ops.push(
             timestamp_raw,
             LibMappingOp::Add(LibMappingAdd {
                 start_avma,
-                end_avma: start_avma + u64::from(size),
+                end_avma,
                 relative_address_at_start,
                 info,
             }),
