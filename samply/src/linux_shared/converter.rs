@@ -1356,9 +1356,13 @@ impl<A: Arch> Converter<A> {
 
         let mut mapping_info = MappingInfo::new_elf(path, avma_range);
         if path_slice.is_empty() {
-            if let Some(pe_mapping) = self.pe_mappings.find_mapping(&avma_range) {
-                mapping_info = MappingInfo::new_pe(pe_mapping);
-            }
+            // Anonymous mappings read from /proc/<pid>/maps have an empty path.
+            // Unless one is part of a PE image, it is not a library. It may hold
+            // JIT code, whose symbols come from a jitdump or perf map file.
+            let Some(pe_mapping) = self.pe_mappings.find_mapping(&avma_range) else {
+                return;
+            };
+            mapping_info = MappingInfo::new_pe(pe_mapping);
         }
 
         let mut file = None;
@@ -2005,5 +2009,102 @@ impl Marker for MmapMarker {
 
     fn field_values(&self) -> StringHandle {
         self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+    use linux_perf_data::linux_perf_event_reader::{CpuMode, Mmap2InodeAndVersion, RawData};
+    use wholesym::PeCodeId;
+
+    use super::*;
+    use crate::cli::{Action, Opt};
+
+    fn make_converter() -> Converter<framehop::ArchNative> {
+        let Action::Import(import_args) = Opt::parse_from(["samply", "import", "perf.data"]).action
+        else {
+            panic!("expected an import action");
+        };
+        let interpretation = EventInterpretation {
+            main_event_attr_index: 0,
+            main_event_name: "cycles".to_string(),
+            sampling_is_time_based: Some(1_000_000),
+            off_cpu_indicator: None,
+            sched_switch_attr_index: None,
+            known_event_indices: HashMap::new(),
+            event_names: vec!["cycles".to_string()],
+        };
+        Converter::new(
+            &import_args.profile_creation_props(),
+            ReferenceTimestamp::from_millis_since_unix_epoch(0.0),
+            "test",
+            HashMap::new(),
+            None,
+            0,
+            Endianness::LittleEndian,
+            framehop::CacheNative::new(),
+            Vec::new(),
+            Vec::new(),
+            interpretation,
+            None,
+            false,
+        )
+    }
+
+    fn mmap(
+        converter: &mut Converter<framehop::ArchNative>,
+        address: u64,
+        length: u64,
+        path: &[u8],
+    ) {
+        converter.handle_mmap2(
+            Mmap2Record {
+                pid: 1,
+                tid: 1,
+                address,
+                length,
+                page_offset: 0,
+                file_id: Mmap2FileId::InodeAndVersion(Mmap2InodeAndVersion {
+                    major: 0,
+                    minor: 0,
+                    inode: 0,
+                    inode_generation: 0,
+                }),
+                protection: PROT_EXEC,
+                flags: 0,
+                path: RawData::Single(path),
+                cpu_mode: CpuMode::User,
+            },
+            0,
+        );
+    }
+
+    /// Anonymous mappings from `/proc/<pid>/maps` have an empty path. They must not
+    /// become libraries, because those take precedence over jitdump and perf map symbols.
+    #[test]
+    fn anonymous_mapping_from_proc_maps_is_not_a_library() {
+        let mut converter = make_converter();
+        mmap(&mut converter, 0x10000, 0x1000, b"");
+        let process = converter.processes.get_by_pid(1, &mut converter.profile);
+        assert!(process.lib_mapping_ops.is_empty());
+    }
+
+    /// Wine can map the image of a PE file into anonymous memory.
+    #[test]
+    fn anonymous_mapping_covering_a_pe_image_is_a_library() {
+        let mut converter = make_converter();
+        // Added directly, because the Nix build has no PE fixture to read.
+        converter.pe_mappings.insert(SuspectedPeMapping {
+            path: "game.exe".into(),
+            code_id: CodeId::PeCodeId(PeCodeId {
+                timestamp: 0,
+                image_size: 0x100000,
+            }),
+            avma_range: AvmaRange::with_start_size(0x140000000, 0x100000),
+        });
+        mmap(&mut converter, 0x140000000, 0x100000, b"");
+        let process = converter.processes.get_by_pid(1, &mut converter.profile);
+        assert!(!process.lib_mapping_ops.is_empty());
     }
 }

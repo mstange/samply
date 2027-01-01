@@ -53,6 +53,12 @@ impl PeMappings {
         }
     }
 
+    #[cfg(test)]
+    pub fn insert(&mut self, mapping: SuspectedPeMapping) {
+        self.suspected_pe_mappings
+            .insert(mapping.avma_range.start(), mapping);
+    }
+
     pub fn find_mapping(&self, avma_range: &AvmaRange) -> Option<&SuspectedPeMapping> {
         let (_, mapping) = self
             .suspected_pe_mappings
